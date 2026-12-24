@@ -1,0 +1,8 @@
+/* EduTrack — pages.css: placeholder pages for upcoming milestones. */
+.stub { min-height: 100vh; display: grid; place-items: center; padding: 2rem 1.25rem; text-align: center;
+  background: radial-gradient(60% 55% at 85% 10%, hsl(172 70% 90% / .75), transparent 70%),
+              radial-gradient(55% 60% at 5% 0%, hsl(238 90% 92% / .9), transparent 70%), var(--bg); }
+.stub__card { width: min(100%, 460px); padding: 2.5rem 2rem; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); }
+.stub__card .logo { margin-bottom: 1.5rem; }
+.stub__card h1 { font-size: 1.7rem; letter-spacing: -0.02em; }
+.stub__card p { margin: .75rem 0 1.75rem; color: var(--ink-500); }
