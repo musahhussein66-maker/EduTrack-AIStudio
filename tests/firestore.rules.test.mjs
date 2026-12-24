@@ -606,7 +606,7 @@ test("13. Date validation rejects impossible calendar dates, bad leap years, and
   }
 });
 
-test("14. Initial atomic batch <= 4 students succeeds (18 worst-case calls), while oversized 17-student single batch fails", async () => {
+test("14. Initial atomic batch <= 4 students succeeds (18 worst-case calls), while oversized 20-student single batch fails", async () => {
   const t1Db = testEnv.authenticatedContext(TEACHER_1.uid, { email: TEACHER_1.email }).firestore();
 
   // 4 students in 1 atomic batch -> 2 + (4 * 4) = 18 worst-case calls <= 20 (8 with batch-wide cache) -> SUCCEEDS
@@ -641,17 +641,17 @@ test("14. Initial atomic batch <= 4 students succeeds (18 worst-case calls), whi
   }
   await assertSucceeds(batch4.commit());
 
-  // 17 students in 1 atomic batch -> exceeds 20-call limit under every caching model (21+ with cache, 70 without) -> FAILS
-  const sid17 = `${CLASS_1_ID}_2026-05-11`;
-  const batch17 = writeBatch(t1Db);
-  batch17.set(doc(t1Db, "attendanceSessions", sid17), {
-    sessionId: sid17,
+  // 20 students in 1 atomic batch -> exceeds 20-call limit even with batch-wide caching (1 user + 1 class + 1 session + 20 students = 23 > 20) -> FAILS
+  const sid20 = `${CLASS_1_ID}_2026-05-11`;
+  const batch20 = writeBatch(t1Db);
+  batch20.set(doc(t1Db, "attendanceSessions", sid20), {
+    sessionId: sid20,
     teacherId: TEACHER_1.uid,
     classId: CLASS_1_ID,
     className: "JSS 2A",
     dateKey: "2026-05-11",
-    totalStudents: 17,
-    presentCount: 17,
+    totalStudents: 20,
+    presentCount: 20,
     lateCount: 0,
     absentCount: 0,
     submissionStatus: "completed",
@@ -659,10 +659,10 @@ test("14. Initial atomic batch <= 4 students succeeds (18 worst-case calls), whi
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
-  for (const stuId of makeStudentIds(17)) {
-    batch17.set(doc(t1Db, "attendanceSessions", sid17, "entries", stuId), {
+  for (const stuId of makeStudentIds(20)) {
+    batch20.set(doc(t1Db, "attendanceSessions", sid20, "entries", stuId), {
       studentId: stuId,
-      sessionId: sid17,
+      sessionId: sid20,
       classId: CLASS_1_ID,
       teacherId: TEACHER_1.uid,
       dateKey: "2026-05-11",
@@ -671,7 +671,7 @@ test("14. Initial atomic batch <= 4 students succeeds (18 worst-case calls), whi
       markedAt: serverTimestamp(),
     });
   }
-  await assertFails(batch17.commit());
+  await assertFails(batch20.commit());
 });
 
 test("15. Entries reject non-existent, inactive, and other-class students, and standalone creates without a parent session", async () => {
@@ -804,18 +804,18 @@ test("16. Zero-count initial in_progress, revision-coupled chunk writes, zero-en
     })
   );
 
-  // Oversized 17-entry revision-coupled in_progress chunk (21+ with cache, 70 without) -> FAILS
+  // Oversized 20-entry revision-coupled in_progress chunk (1 user + 1 class + 1 session + 20 students = 23 > 20) -> FAILS
   const tooBigInProg = writeBatch(t1Db);
   tooBigInProg.update(doc(t1Db, "attendanceSessions", sid), {
-    totalStudents: 17,
-    presentCount: 17,
+    totalStudents: 20,
+    presentCount: 20,
     lateCount: 0,
     absentCount: 0,
     submissionStatus: "in_progress",
     revision: 2,
     updatedAt: serverTimestamp(),
   });
-  for (const stuId of all20.slice(0, 17)) {
+  for (const stuId of all20) {
     tooBigInProg.set(doc(t1Db, "attendanceSessions", sid, "entries", stuId), {
       studentId: stuId,
       sessionId: sid,
