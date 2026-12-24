@@ -7,11 +7,18 @@
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
-    "build": "node --check server.js && node --check js/main.js && node --check js/firebase-config.js && node --check js/firebase.js && node --check js/pages/login.js && node --check js/pages/register.js && node --check js/services/auth-service.js && node --check js/services/session.js && node --check js/utils/errors.js && node --check js/utils/ui.js && node --check js/utils/validators.js",
-    "lint": "npm run build && node --test tests/auth-utils.test.mjs",
-    "test": "node --test tests/auth-utils.test.mjs"
+    "build": "node --check server.js && node --check js/main.js && node --check js/firebase-config.js && node --check js/firebase.js && node --check js/pages/login.js && node --check js/pages/register.js && node --check js/services/auth-service.js && node --check js/services/session.js && node --check js/utils/errors.js && node --check js/utils/ui.js && node --check js/utils/validators.js && node --check tests/firestore.rules.test.mjs",
+    "lint": "npm run build && ./node_modules/.bin/eslint firestore.rules && node --test tests/auth-utils.test.mjs",
+    "test": "node --test tests/auth-utils.test.mjs",
+    "test:rules": "firebase emulators:exec --only firestore \"node --test tests/firestore.rules.test.mjs\""
   },
   "dependencies": {
     "express": "^5.3.0"
+  },
+  "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "eslint": "^10.17.0",
+    "firebase": "^13.5.1"
   }
 }

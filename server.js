@@ -12,6 +12,9 @@ const BLOCKED_PREFIXES = [
   "/server.js",
   "/package.json",
   "/package-lock.json",
+  "/firestore.rules",
+  "/firebase.json",
+  "/eslint.config.mjs",
   "/node_modules",
   "/tests",
 ];

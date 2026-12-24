@@ -16,11 +16,16 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isValidId(id) {
-      return id is string
-        && id.size() >= 1
-        && id.size() <= 128
-        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    // Firebase Auth UIDs are 1–128 characters and may include non-alphanumeric
+    // characters (e.g., '.', ':', '|', '+', '=') for federated or imported accounts.
+    // Enforce Firebase's 128-character limit, disallow forward slashes, and block dot segments.
+    function isValidUid(uid) {
+      return uid is string
+        && uid.size() >= 1
+        && uid.size() <= 128
+        && uid.matches('^[^/]+$')
+        && uid != '.'
+        && uid != '..';
     }
 
     function isOwner(uid) {
@@ -56,12 +61,13 @@ service cloud.firestore {
     }
 
     // Schema & type validation matching js/services/auth-service.js and js/utils/validators.js.
+    // PHONE_RE allows an optional leading '+' followed by 7–20 digits/spaces/()/hyphens (max 21 chars).
     function isValidUserProfile(data, uid) {
       return data.keys().hasAll(['uid', 'fullName', 'email', 'role', 'status', 'createdAt'])
         && data.keys().hasOnly(['uid', 'fullName', 'email', 'role', 'status', 'createdAt', 'phone', 'subject'])
         && data.uid is string
         && data.uid == uid
-        && isValidId(data.uid)
+        && isValidUid(data.uid)
         && data.fullName is string
         && data.fullName.size() >= 2
         && data.fullName.size() <= 80
@@ -72,7 +78,7 @@ service cloud.firestore {
         && (!('phone' in data) || (
           data.phone is string
           && data.phone.size() >= 7
-          && data.phone.size() <= 20
+          && data.phone.size() <= 21
           && data.phone.matches('^\\+?[0-9\\s()\\-]{7,20}$')
         ))
         && (!('subject' in data) || (
@@ -89,7 +95,7 @@ service cloud.firestore {
       // can show the disabled-account message before signing them out).
       // Active administrators can read any user profile.
       allow get: if isSignedIn()
-        && isValidId(uid)
+        && isValidUid(uid)
         && (isOwner(uid) || isActiveAdmin());
 
       // Only active administrators can list/query the staff directory.
@@ -97,9 +103,9 @@ service cloud.firestore {
 
       // Public self-registration: authenticated users may only create their own
       // profile document with role == 'teacher', status == 'active', matching Auth
-      // email, and server timestamp. Admin accounts cannot be self-created.
+      // email, and serverTimestamp() (verified via request.time).
       allow create: if isSignedIn()
-        && isValidId(uid)
+        && isValidUid(uid)
         && isOwner(uid)
         && isValidUserProfile(incoming(), uid)
         && incoming().uid == request.auth.uid
@@ -111,14 +117,15 @@ service cloud.firestore {
       // Updates enforce full schema validation and lock uid, email, createdAt, and role.
       // Nobody can promote a user to admin from the client SDK.
       allow update: if isSignedIn()
-        && isValidId(uid)
+        && isValidUid(uid)
         && isValidUserProfile(incoming(), uid)
         && incoming().uid == existing().uid
         && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
         && incoming().role == existing().role
         && (
-          // Active user updating their own non-privileged profile fields only
+          // Tier 1: Active user (teacher or admin) updating their own non-privileged
+          // profile fields only — cannot change role or status.
           (
             isOwner(uid)
             && existing().status == 'active'
@@ -126,17 +133,19 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'subject'])
           )
           ||
-          // Active admin managing staff profile fields or enabling/disabling accounts
-          // (admins cannot disable their own account or change anyone's role)
+          // Tier 2: Active administrator managing TEACHER accounts only.
+          // Ordinary admins cannot modify or disable other administrator accounts
+          // (or disable themselves); admin lifecycle stays under school-owner control.
           (
             isActiveAdmin()
-            && !(isOwner(uid) && incoming().status != existing().status)
+            && !isOwner(uid)
+            && existing().role == 'teacher'
             && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'subject', 'status'])
           )
         );
 
       // Prevent client-side profile deletion to preserve attendance audit history.
-      // Deactivate accounts by setting status = 'disabled' instead.
+      // Deactivate teacher accounts by setting status = 'disabled' instead.
       allow delete: if false;
     }
   }
