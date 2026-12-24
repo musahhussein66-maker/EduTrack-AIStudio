@@ -35,22 +35,26 @@ export async function getProfile(uid) {
  * parameter: nothing a visitor types can change it.
  */
 export async function registerTeacher({ fullName, email, password, phone, subject }) {
+  const cleanFullName = String(fullName ?? "").trim();
+  const cleanPhone = String(phone ?? "").trim();
+  const cleanSubject = String(subject ?? "").trim();
+
   const { user } = await createUserWithEmailAndPassword(auth, email, password);
 
   const profile = {
     uid: user.uid,
-    fullName,
+    fullName: cleanFullName,
     email: user.email,
     role: ROLES.TEACHER,
     status: STATUS.ACTIVE,
     createdAt: serverTimestamp(),
   };
   // Optional fields are omitted (not stored as "") when empty.
-  if (phone) profile.phone = phone;
-  if (subject) profile.subject = subject;
+  if (cleanPhone) profile.phone = cleanPhone;
+  if (cleanSubject) profile.subject = cleanSubject;
 
   try {
-    await updateProfile(user, { displayName: fullName });
+    await updateProfile(user, { displayName: cleanFullName });
     await setDoc(doc(db, "users", user.uid), profile);
   } catch (err) {
     // Roll back so we never leave an Auth account without a profile (it could not use the app).
@@ -63,7 +67,14 @@ export async function registerTeacher({ fullName, email, password, phone, subjec
 /** Sign in, then load and validate the profile. Resolves to the profile. */
 export async function loginUser(email, password) {
   const { user } = await signInWithEmailAndPassword(auth, email, password);
-  const profile = await getProfile(user.uid);
+
+  let profile;
+  try {
+    profile = await getProfile(user.uid);
+  } catch (err) {
+    await signOut(auth).catch(() => {});
+    throw err;
+  }
 
   if (!profile) {
     await signOut(auth);
