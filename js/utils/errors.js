@@ -50,6 +50,9 @@ const ATTENDANCE_ERRORS = {
   "edutrack/session-in-progress": "An incomplete attendance submission already exists for this class and date. Resume it to finish saving.",
   "edutrack/no-active-students": "Add at least one active student to this class before taking attendance.",
   "edutrack/no-changes": "No changes were detected in this attendance session.",
+  "edutrack/duplicate-student-entry": "Duplicate student entries were detected. Refresh the class roll and try again.",
+  "edutrack/session-conflict": "This attendance session was updated on another tab or device. The latest saved state has been reloaded—please review and try again.",
+  "edutrack/partial-edit-interrupted": "Only part of this bulk edit was saved before an error occurred. Review the current saved entries before continuing.",
 };
 
 const FALLBACK = "Something went wrong. Please try again.";

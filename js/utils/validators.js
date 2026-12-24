@@ -83,11 +83,18 @@ export function validateAttendanceSubmission({ classId, dateKey, entries, notes 
   if (!Array.isArray(entries) || entries.length < 1 || entries.length > 500) {
     e.entries = "At least one active student must be marked to submit attendance.";
   } else {
+    const seenIds = new Set();
     for (const entry of entries) {
-      if (!entry?.studentId || !VALID_ATTENDANCE_STATUSES.has(entry.status)) {
+      const id = String(entry?.studentId ?? "").trim();
+      if (!id || !VALID_ATTENDANCE_STATUSES.has(entry.status)) {
         e.entries = "Every student must be marked Present, Late, or Absent.";
         break;
       }
+      if (seenIds.has(id)) {
+        e.entries = "Duplicate student entries are not allowed.";
+        break;
+      }
+      seenIds.add(id);
       if (String(entry.note ?? "").trim().length > 200) {
         e.entries = "Individual student notes must be 200 characters or fewer.";
         break;

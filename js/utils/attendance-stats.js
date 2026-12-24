@@ -162,11 +162,150 @@ export function chunkArray(items = [], chunkSize = MAX_ENTRIES_PER_BATCH) {
 }
 
 /**
+ * Reject empty or duplicate studentId values before computing counts or planning batches.
+ * Throws an error with code 'edutrack/duplicate-student-entry' on duplicates.
+ */
+export function assertUniqueStudentEntries(entries = []) {
+  if (!Array.isArray(entries)) {
+    throw Object.assign(new Error("Entries must be an array"), {
+      code: "edutrack/no-active-students",
+    });
+  }
+  const seen = new Set();
+  for (const entry of entries) {
+    const id = String(entry?.studentId ?? "").trim();
+    if (!id) {
+      throw Object.assign(new Error("Missing studentId"), {
+        code: "edutrack/duplicate-student-entry",
+      });
+    }
+    if (seen.has(id)) {
+      throw Object.assign(new Error(`Duplicate student entry: ${id}`), {
+        code: "edutrack/duplicate-student-entry",
+        duplicateStudentId: id,
+      });
+    }
+    seen.add(id);
+  }
+}
+
+/**
+ * Merge caller-supplied entries onto all previously persisted Firestore entries.
+ * Preserves every previously saved student entry (since entries cannot be deleted)
+ * so union counts always account for the complete stored subcollection.
+ */
+export function mergeEntriesWithExisting(existingEntries = [], nextEntries = []) {
+  assertUniqueStudentEntries(nextEntries);
+
+  const workingMap = new Map();
+  for (const entry of existingEntries) {
+    const id = String(entry?.studentId ?? "").trim();
+    if (id) {
+      workingMap.set(id, {
+        studentId: id,
+        studentName: String(entry.studentName ?? "").trim(),
+        status: entry.status,
+        note: String(entry.note ?? "").trim(),
+      });
+    }
+  }
+
+  const pendingOps = [];
+  for (const next of nextEntries) {
+    const id = String(next.studentId).trim();
+    const normalized = {
+      studentId: id,
+      studentName: String(next.studentName ?? "").trim(),
+      status: next.status,
+      note: String(next.note ?? "").trim(),
+    };
+    const prev = workingMap.get(id);
+
+    if (!prev) {
+      pendingOps.push({ op: "create", entry: normalized });
+    } else if (
+      prev.status !== normalized.status ||
+      prev.note !== normalized.note ||
+      prev.studentName !== normalized.studentName
+    ) {
+      pendingOps.push({ op: "update", entry: normalized });
+    }
+  }
+
+  const finalMap = new Map(workingMap);
+  for (const op of pendingOps) {
+    finalMap.set(op.entry.studentId, op.entry);
+  }
+
+  return {
+    initialMap: workingMap,
+    pendingOps,
+    unionEntries: Array.from(finalMap.values()),
+    finalCounts: computeEntryCounts(Array.from(finalMap.values())),
+  };
+}
+
+/**
+ * Plan revision-coupled atomic chunks for Path B (> 15 new submissions) and
+ * resumeInProgressAttendance(). Every chunk computes cumulative counts from the
+ * COMPLETE union of previously saved entries plus entries committed through that
+ * chunk, advancing revision by +1 and transitioning to 'completed' on the final chunk.
+ * Rejects finalizing with zero total union entries.
+ */
+export function planInProgressChunks(
+  existingEntries = [],
+  nextEntries = [],
+  baseRevision = 1,
+  chunkSize = MAX_ENTRIES_PER_BATCH
+) {
+  const { initialMap, pendingOps, unionEntries, finalCounts } = mergeEntriesWithExisting(
+    existingEntries,
+    nextEntries
+  );
+
+  if (unionEntries.length === 0 || finalCounts.totalStudents < 1) {
+    throw Object.assign(new Error("Cannot finalize attendance with zero entries"), {
+      code: "edutrack/no-active-students",
+    });
+  }
+
+  const opChunks = chunkArray(pendingOps, chunkSize);
+  const workingMap = new Map(initialMap);
+  const batches = [];
+  let revision = Number(baseRevision) || 1;
+
+  for (let i = 0; i < opChunks.length; i += 1) {
+    const chunk = opChunks[i];
+    for (const op of chunk) {
+      workingMap.set(op.entry.studentId, op.entry);
+    }
+    revision += 1;
+    const isFinal = i === opChunks.length - 1;
+    batches.push({
+      revision,
+      changes: chunk,
+      counts: computeEntryCounts(Array.from(workingMap.values())),
+      isIntermediate: !isFinal,
+      isFinal,
+      submissionStatus: isFinal ? "completed" : "in_progress",
+    });
+  }
+
+  return {
+    batches,
+    finalCounts,
+    totalUnionCount: unionEntries.length,
+  };
+}
+
+/**
  * Plan atomic edit batches for an existing completed attendance session.
  * Each batch modifies at most `chunkSize` (default 15) student entries and computes
  * coherent running summary counts and monotonic revision (+1 per batch) so every
  * intermediate commit leaves the parent session accurate and within Firestore's
  * 20-document-access batch limit (4 + M <= 19).
+ * Intermediate chunks of multi-batch edits are marked `editInProgress: true`;
+ * the final chunk clears `editInProgress`.
  */
 export function planAtomicEditBatches(
   existingEntries = [],
@@ -174,69 +313,48 @@ export function planAtomicEditBatches(
   baseRevision = 1,
   chunkSize = MAX_ENTRIES_PER_BATCH
 ) {
-  const workingMap = new Map();
-  for (const entry of existingEntries) {
-    if (entry?.studentId) {
-      workingMap.set(entry.studentId, {
-        studentId: entry.studentId,
-        studentName: entry.studentName || "",
-        status: entry.status,
-        note: String(entry.note ?? "").trim(),
-      });
-    }
-  }
+  const { initialMap, pendingOps } = mergeEntriesWithExisting(existingEntries, nextEntries);
 
-  const diffs = [];
-  for (const next of nextEntries) {
-    if (!next?.studentId) continue;
-    const normalizedNote = String(next.note ?? "").trim();
-    const normalizedName = String(next.studentName ?? "").trim();
-    const prev = workingMap.get(next.studentId);
-
-    if (!prev) {
-      diffs.push({
-        op: "create",
-        entry: {
-          studentId: next.studentId,
-          studentName: normalizedName,
-          status: next.status,
-          note: normalizedNote,
-        },
-      });
-    } else if (
-      prev.status !== next.status ||
-      prev.note !== normalizedNote ||
-      prev.studentName !== normalizedName
-    ) {
-      diffs.push({
-        op: "update",
-        entry: {
-          studentId: next.studentId,
-          studentName: normalizedName,
-          status: next.status,
-          note: normalizedNote,
-        },
-      });
-    }
-  }
-
-  const diffChunks = chunkArray(diffs, chunkSize);
+  const diffChunks = chunkArray(pendingOps, chunkSize);
+  const workingMap = new Map(initialMap);
   const batches = [];
   let revision = Number(baseRevision) || 1;
 
-  for (const chunk of diffChunks) {
+  for (let i = 0; i < diffChunks.length; i += 1) {
+    const chunk = diffChunks[i];
     for (const change of chunk) {
       workingMap.set(change.entry.studentId, change.entry);
     }
     revision += 1;
+    const isFinal = i === diffChunks.length - 1;
     batches.push({
       revision,
       changes: chunk,
       counts: computeEntryCounts(Array.from(workingMap.values())),
+      isIntermediate: !isFinal,
+      isFinal,
+      editInProgress: !isFinal,
     });
   }
 
   return batches;
+}
+
+/**
+ * Non-authoritative diagnostic helper comparing a completed session's stored
+ * summary counts against the actual server-fetched entry documents.
+ */
+export function detectSessionCountMismatch(session, entries = []) {
+  const expectedCounts = computeEntryCounts(entries);
+  if (!session || session.submissionStatus !== "completed") {
+    return { hasMismatch: false, expectedCounts };
+  }
+  const hasMismatch =
+    Number(session.presentCount) !== expectedCounts.presentCount ||
+    Number(session.lateCount) !== expectedCounts.lateCount ||
+    Number(session.absentCount) !== expectedCounts.absentCount ||
+    Number(session.totalStudents) !== expectedCounts.totalStudents;
+  return { hasMismatch, expectedCounts };
 }
 
 /**

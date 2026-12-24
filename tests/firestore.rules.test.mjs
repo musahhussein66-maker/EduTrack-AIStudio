@@ -5,6 +5,7 @@
  *   firebase emulators:exec --only firestore "node --test tests/firestore.rules.test.mjs"
  */
 import test, { before, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,10 +17,13 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
+  getCountFromServer,
   getDoc,
   getDocs,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -47,6 +51,14 @@ let testEnv;
 
 function makeStudentIds(count, prefix = "stu") {
   return Array.from({ length: count }, (_, idx) => `${prefix}${String(idx + 1).padStart(2, "0")}`);
+}
+
+function futureDateKey(daysAhead = 5) {
+  const dt = new Date(Date.now() + daysAhead * 24 * 60 * 60 * 1000);
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
 }
 
 async function seedBaseFixtures() {
@@ -358,7 +370,7 @@ test("9. User can read their own profile but cannot read or list another user's 
 // Stage 2B: Classes, Students, Attendance Sessions & Entries
 // ==========================================================
 
-test("10. Unauthenticated, disabled teachers, and admins are blocked from teacher class/attendance records", async () => {
+test("10. Unauthenticated, disabled teachers, and admins are blocked from teacher class, student count, and attendance records", async () => {
   const anonDb = testEnv.unauthenticatedContext().firestore();
   const disabledDb = testEnv
     .authenticatedContext(DISABLED_TEACHER.uid, { email: DISABLED_TEACHER.email })
@@ -371,6 +383,16 @@ test("10. Unauthenticated, disabled teachers, and admins are blocked from teache
     await assertFails(getDoc(doc(db, "classes", CLASS_1_ID)));
     await assertFails(getDocs(query(collection(db, "classes"), where("teacherId", "==", TEACHER_1.uid))));
     await assertFails(getDoc(doc(db, "classes", CLASS_1_ID, "students", "stu01")));
+    await assertFails(
+      getCountFromServer(
+        query(
+          collection(db, "classes", CLASS_1_ID, "students"),
+          where("teacherId", "==", TEACHER_1.uid),
+          where("status", "==", "active")
+        )
+      )
+    );
+    await assertFails(getDoc(doc(db, "attendanceSessions", `${CLASS_1_ID}_2026-05-20`)));
   }
 });
 
@@ -438,10 +460,40 @@ test("11. Classes enforce teacher isolation, soft-archiving, immutable ownership
   await assertFails(updateDoc(doc(t2Db, "classes", CLASS_1_ID), { name: "Stolen", updatedAt: serverTimestamp() }));
 });
 
-test("12. Students enforce parent class ownership, active-class creation, soft deactivation, and isolation", async () => {
+test("12. Students enforce parent ownership, active-class creation, scoped list/count queries, immutable fields, and isolation", async () => {
   await seedTeacher2Profile();
   const t1Db = testEnv.authenticatedContext(TEACHER_1.uid, { email: TEACHER_1.email }).firestore();
   const t2Db = testEnv.authenticatedContext(TEACHER_2.uid, { email: TEACHER_2.email }).firestore();
+
+  // Scoped active-student count (getCountFromServer) and list succeed for owner
+  const countSnap = await assertSucceeds(
+    getCountFromServer(
+      query(
+        collection(t1Db, "classes", CLASS_1_ID, "students"),
+        where("teacherId", "==", TEACHER_1.uid),
+        where("status", "==", "active")
+      )
+    )
+  );
+  assert.equal(countSnap.data().count, 22);
+  await assertSucceeds(
+    getDocs(query(collection(t1Db, "classes", CLASS_1_ID, "students"), where("teacherId", "==", TEACHER_1.uid)))
+  );
+
+  // Unscoped list fails even for owner; Teacher 2 count/list fail
+  await assertFails(getDocs(collection(t1Db, "classes", CLASS_1_ID, "students")));
+  await assertFails(
+    getCountFromServer(
+      query(
+        collection(t2Db, "classes", CLASS_1_ID, "students"),
+        where("teacherId", "==", TEACHER_1.uid),
+        where("status", "==", "active")
+      )
+    )
+  );
+  await assertFails(
+    getDocs(query(collection(t2Db, "classes", CLASS_1_ID, "students"), where("teacherId", "==", TEACHER_1.uid)))
+  );
 
   // Add student to active owned class
   await assertSucceeds(
@@ -470,10 +522,22 @@ test("12. Students enforce parent class ownership, active-class creation, soft d
     })
   );
 
-  // Soft-deactivate succeeds; hard-delete fails
+  // Soft-deactivate succeeds; immutable ownership tampering and hard-delete fail
   await assertSucceeds(
     updateDoc(doc(t1Db, "classes", CLASS_1_ID, "students", "stuFresh01"), {
       status: "inactive",
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(t1Db, "classes", CLASS_1_ID, "students", "stuFresh01"), {
+      teacherId: TEACHER_2.uid,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(t1Db, "classes", CLASS_1_ID, "students", "stuFresh01"), {
+      classId: CLASS_2_ID,
       updatedAt: serverTimestamp(),
     })
   );
@@ -494,10 +558,10 @@ test("12. Students enforce parent class ownership, active-class creation, soft d
   );
 });
 
-test("13. Date validation rejects impossible calendar dates, bad leap years, and future dates", async () => {
+test("13. Date validation rejects impossible calendar dates, bad leap years, and future dates; accepts valid leap & leading-zero 08/09 dates", async () => {
   const t1Db = testEnv.authenticatedContext(TEACHER_1.uid, { email: TEACHER_1.email }).firestore();
 
-  for (const badDate of ["2026-02-31", "2026-02-29", "2100-02-29", "2026-04-31", "2029-01-01"]) {
+  for (const badDate of ["2026-02-31", "2026-02-29", "2100-02-29", "2026-04-31", futureDateKey(5)]) {
     const sid = `${CLASS_1_ID}_${badDate}`;
     await assertFails(
       setDoc(doc(t1Db, "attendanceSessions", sid), {
@@ -518,25 +582,27 @@ test("13. Date validation rejects impossible calendar dates, bad leap years, and
     );
   }
 
-  // Valid historical leap day succeeds
-  const leapSid = `${CLASS_1_ID}_2024-02-29`;
-  await assertSucceeds(
-    setDoc(doc(t1Db, "attendanceSessions", leapSid), {
-      sessionId: leapSid,
-      teacherId: TEACHER_1.uid,
-      classId: CLASS_1_ID,
-      className: "JSS 2A",
-      dateKey: "2024-02-29",
-      totalStudents: 1,
-      presentCount: 1,
-      lateCount: 0,
-      absentCount: 0,
-      submissionStatus: "completed",
-      revision: 1,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
-  );
+  // Valid historical leap day and leading-zero 08/09 date succeed
+  for (const goodDate of ["2024-02-29", "2025-08-09"]) {
+    const sid = `${CLASS_1_ID}_${goodDate}`;
+    await assertSucceeds(
+      setDoc(doc(t1Db, "attendanceSessions", sid), {
+        sessionId: sid,
+        teacherId: TEACHER_1.uid,
+        classId: CLASS_1_ID,
+        className: "JSS 2A",
+        dateKey: goodDate,
+        totalStudents: 1,
+        presentCount: 1,
+        lateCount: 0,
+        absentCount: 0,
+        submissionStatus: "completed",
+        revision: 1,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  }
 });
 
 test("14. Initial atomic batch <= 15 students succeeds (19 calls), while 17+ single batch fails 20-call limit", async () => {
@@ -607,10 +673,26 @@ test("14. Initial atomic batch <= 15 students succeeds (19 calls), while 17+ sin
   await assertFails(batch17.commit());
 });
 
-test("15. Entries reject non-existent, inactive, and other-class students", async () => {
+test("15. Entries reject non-existent, inactive, and other-class students, and standalone creates without a parent session", async () => {
   const t1Db = testEnv.authenticatedContext(TEACHER_1.uid, { email: TEACHER_1.email }).firestore();
-  const sid = `${CLASS_1_ID}_2026-05-12`;
 
+  // Standalone entry creation for a non-existent session fails (matchesPostBatchSession)
+  const ghostSid = `${CLASS_1_ID}_2026-05-09`;
+  await assertFails(
+    setDoc(doc(t1Db, "attendanceSessions", ghostSid, "entries", "stu01"), {
+      studentId: "stu01",
+      sessionId: ghostSid,
+      classId: CLASS_1_ID,
+      teacherId: TEACHER_1.uid,
+      dateKey: "2026-05-09",
+      studentName: "Student stu01",
+      status: "present",
+      markedAt: serverTimestamp(),
+    })
+  );
+
+  // Create zero-count in_progress parent session (rev 1)
+  const sid = `${CLASS_1_ID}_2026-05-12`;
   await assertSucceeds(
     setDoc(doc(t1Db, "attendanceSessions", sid), {
       sessionId: sid,
@@ -618,8 +700,8 @@ test("15. Entries reject non-existent, inactive, and other-class students", asyn
       classId: CLASS_1_ID,
       className: "JSS 2A",
       dateKey: "2026-05-12",
-      totalStudents: 1,
-      presentCount: 1,
+      totalStudents: 0,
+      presentCount: 0,
       lateCount: 0,
       absentCount: 0,
       submissionStatus: "in_progress",
@@ -629,28 +711,57 @@ test("15. Entries reject non-existent, inactive, and other-class students", asyn
     })
   );
 
+  // Even inside a valid revision-coupled batch, invalid student targets fail
   for (const invalidStuId of ["stuDoesNotExist", "stuInactive01", "stuOtherClass01"]) {
-    await assertFails(
-      setDoc(doc(t1Db, "attendanceSessions", sid, "entries", invalidStuId), {
-        studentId: invalidStuId,
-        sessionId: sid,
-        classId: CLASS_1_ID,
-        teacherId: TEACHER_1.uid,
-        dateKey: "2026-05-12",
-        studentName: "Invalid Target",
-        status: "present",
-        markedAt: serverTimestamp(),
-      })
-    );
+    const badBatch = writeBatch(t1Db);
+    badBatch.update(doc(t1Db, "attendanceSessions", sid), {
+      totalStudents: 1,
+      presentCount: 1,
+      lateCount: 0,
+      absentCount: 0,
+      submissionStatus: "in_progress",
+      revision: 2,
+      updatedAt: serverTimestamp(),
+    });
+    badBatch.set(doc(t1Db, "attendanceSessions", sid, "entries", invalidStuId), {
+      studentId: invalidStuId,
+      sessionId: sid,
+      classId: CLASS_1_ID,
+      teacherId: TEACHER_1.uid,
+      dateKey: "2026-05-12",
+      studentName: "Invalid Target",
+      status: "present",
+      markedAt: serverTimestamp(),
+    });
+    await assertFails(badBatch.commit());
   }
 });
 
-test("16. Large-class (>15) chunked submission, interruption resumption, and finalization succeed", async () => {
+test("16. Zero-count initial in_progress, revision-coupled chunk writes, zero-entry completion block, and concurrent revision conflict protection", async () => {
   const t1Db = testEnv.authenticatedContext(TEACHER_1.uid, { email: TEACHER_1.email }).firestore();
   const sid = `${CLASS_1_ID}_2026-05-13`;
   const all20 = makeStudentIds(20);
 
-  // Step 1: create in_progress session (2 calls)
+  // Cannot create a completed session with 0 totalStudents
+  await assertFails(
+    setDoc(doc(t1Db, "attendanceSessions", `${CLASS_1_ID}_2026-05-08`), {
+      sessionId: `${CLASS_1_ID}_2026-05-08`,
+      teacherId: TEACHER_1.uid,
+      classId: CLASS_1_ID,
+      className: "JSS 2A",
+      dateKey: "2026-05-08",
+      totalStudents: 0,
+      presentCount: 0,
+      lateCount: 0,
+      absentCount: 0,
+      submissionStatus: "completed",
+      revision: 1,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Step 1: create zero-count in_progress session (revision 1) -> SUCCEEDS
   await assertSucceeds(
     setDoc(doc(t1Db, "attendanceSessions", sid), {
       sessionId: sid,
@@ -658,8 +769,8 @@ test("16. Large-class (>15) chunked submission, interruption resumption, and fin
       classId: CLASS_1_ID,
       className: "JSS 2A",
       dateKey: "2026-05-13",
-      totalStudents: 20,
-      presentCount: 20,
+      totalStudents: 0,
+      presentCount: 0,
       lateCount: 0,
       absentCount: 0,
       submissionStatus: "in_progress",
@@ -669,8 +780,65 @@ test("16. Large-class (>15) chunked submission, interruption resumption, and fin
     })
   );
 
-  // Step 2: Chunk 1 (15 entries -> 3 + 15 = 18 calls <= 20)
+  // Cannot transition 0-count in_progress session to completed with totalStudents: 0
+  await assertFails(
+    updateDoc(doc(t1Db, "attendanceSessions", sid), {
+      submissionStatus: "completed",
+      revision: 2,
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Standalone entry create against in_progress session WITHOUT parent revision + 1 -> FAILS
+  await assertFails(
+    setDoc(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
+      studentId: "stu01",
+      sessionId: sid,
+      classId: CLASS_1_ID,
+      teacherId: TEACHER_1.uid,
+      dateKey: "2026-05-13",
+      studentName: "Student stu01",
+      status: "present",
+      markedAt: serverTimestamp(),
+    })
+  );
+
+  // Oversized 17-entry revision-coupled in_progress chunk (4 + 17 = 21 > 20) -> FAILS
+  const tooBigInProg = writeBatch(t1Db);
+  tooBigInProg.update(doc(t1Db, "attendanceSessions", sid), {
+    totalStudents: 17,
+    presentCount: 17,
+    lateCount: 0,
+    absentCount: 0,
+    submissionStatus: "in_progress",
+    revision: 2,
+    updatedAt: serverTimestamp(),
+  });
+  for (const stuId of all20.slice(0, 17)) {
+    tooBigInProg.set(doc(t1Db, "attendanceSessions", sid, "entries", stuId), {
+      studentId: stuId,
+      sessionId: sid,
+      classId: CLASS_1_ID,
+      teacherId: TEACHER_1.uid,
+      dateKey: "2026-05-13",
+      studentName: `Student ${stuId}`,
+      status: "present",
+      markedAt: serverTimestamp(),
+    });
+  }
+  await assertFails(tooBigInProg.commit());
+
+  // Step 2: Revision-coupled Chunk 1 (15 entries + rev 1 -> 2, totalStudents: 15 -> 4 + 15 = 19 calls) -> SUCCEEDS
   const chunk1 = writeBatch(t1Db);
+  chunk1.update(doc(t1Db, "attendanceSessions", sid), {
+    totalStudents: 15,
+    presentCount: 15,
+    lateCount: 0,
+    absentCount: 0,
+    submissionStatus: "in_progress",
+    revision: 2,
+    updatedAt: serverTimestamp(),
+  });
   for (const stuId of all20.slice(0, 15)) {
     chunk1.set(doc(t1Db, "attendanceSessions", sid, "entries", stuId), {
       studentId: stuId,
@@ -685,14 +853,31 @@ test("16. Large-class (>15) chunked submission, interruption resumption, and fin
   }
   await assertSucceeds(chunk1.commit());
 
-  // Step 3: Resume after interruption — Chunk 2 (5 remaining entries + 1 idempotent update while in_progress)
-  const chunk2 = writeBatch(t1Db);
-  chunk2.update(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
+  // Standalone entry update against in_progress session WITHOUT parent revision + 1 -> FAILS
+  await assertFails(
+    updateDoc(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
+      status: "late",
+      markedAt: serverTimestamp(),
+    })
+  );
+
+  // Step 3: Simulated concurrent finalization — two competing batches both target revision 2 -> 3
+  const winningFinal = writeBatch(t1Db);
+  winningFinal.update(doc(t1Db, "attendanceSessions", sid), {
+    totalStudents: 20,
+    presentCount: 19,
+    lateCount: 1,
+    absentCount: 0,
+    submissionStatus: "completed",
+    revision: 3,
+    updatedAt: serverTimestamp(),
+  });
+  winningFinal.update(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
     status: "late",
     markedAt: serverTimestamp(),
   });
   for (const stuId of all20.slice(15)) {
-    chunk2.set(doc(t1Db, "attendanceSessions", sid, "entries", stuId), {
+    winningFinal.set(doc(t1Db, "attendanceSessions", sid, "entries", stuId), {
       studentId: stuId,
       sessionId: sid,
       classId: CLASS_1_ID,
@@ -703,22 +888,27 @@ test("16. Large-class (>15) chunked submission, interruption resumption, and fin
       markedAt: serverTimestamp(),
     });
   }
-  await assertSucceeds(chunk2.commit());
 
-  // Step 4: Finalize to completed (revision 2)
-  await assertSucceeds(
-    updateDoc(doc(t1Db, "attendanceSessions", sid), {
-      presentCount: 19,
-      lateCount: 1,
-      absentCount: 0,
-      submissionStatus: "completed",
-      revision: 2,
-      updatedAt: serverTimestamp(),
-    })
-  );
+  const losingConcurrent = writeBatch(t1Db);
+  losingConcurrent.update(doc(t1Db, "attendanceSessions", sid), {
+    totalStudents: 20,
+    presentCount: 20,
+    lateCount: 0,
+    absentCount: 0,
+    submissionStatus: "completed",
+    revision: 3,
+    updatedAt: serverTimestamp(),
+  });
+  losingConcurrent.update(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
+    status: "absent",
+    markedAt: serverTimestamp(),
+  });
+
+  await assertSucceeds(winningFinal.commit());
+  await assertFails(losingConcurrent.commit());
 });
 
-test("17. Completed sessions block duplicate creation, downgrade, and standalone entry creates/updates; atomic revision edits succeed", async () => {
+test("17. Completed sessions block duplicates, downgrades, standalone writes, stale/skipped revisions, cross-teacher writes, and inactive adds; atomic edits & deactivated-student updates succeed", async () => {
   await seedTeacher2Profile();
   const t1Db = testEnv.authenticatedContext(TEACHER_1.uid, { email: TEACHER_1.email }).firestore();
   const t2Db = testEnv.authenticatedContext(TEACHER_2.uid, { email: TEACHER_2.email }).firestore();
@@ -783,15 +973,13 @@ test("17. Completed sessions block duplicate creation, downgrade, and standalone
     })
   );
 
-  // 3. Standalone entry UPDATE against completed session (without parent session revision bump) -> FAILS
+  // 3. Standalone entry UPDATE and CREATE against completed session -> FAIL
   await assertFails(
     updateDoc(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
       status: "late",
       markedAt: serverTimestamp(),
     })
   );
-
-  // 4. Standalone entry CREATE (adding missing stu03) against completed session -> FAILS
   await assertFails(
     setDoc(doc(t1Db, "attendanceSessions", sid, "entries", "stu03"), {
       studentId: "stu03",
@@ -805,7 +993,56 @@ test("17. Completed sessions block duplicate creation, downgrade, and standalone
     })
   );
 
-  // 5. Valid ATOMIC EDIT batch: update stu01 -> late AND add missing stu03 + bump session revision 1 -> 2 -> SUCCEEDS
+  // 4. Skipped revision (+2) and client-forged updatedAt in edit batch -> FAIL
+  const badRevBatch = writeBatch(t1Db);
+  badRevBatch.update(doc(t1Db, "attendanceSessions", sid), {
+    presentCount: 1,
+    lateCount: 1,
+    revision: 3,
+    updatedAt: serverTimestamp(),
+  });
+  badRevBatch.update(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
+    status: "late",
+    markedAt: serverTimestamp(),
+  });
+  await assertFails(badRevBatch.commit());
+
+  const forgedTsBatch = writeBatch(t1Db);
+  forgedTsBatch.update(doc(t1Db, "attendanceSessions", sid), {
+    presentCount: 1,
+    lateCount: 1,
+    revision: 2,
+    updatedAt: Timestamp.fromDate(new Date("2025-01-01T00:00:00Z")),
+  });
+  forgedTsBatch.update(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
+    status: "late",
+    markedAt: serverTimestamp(),
+  });
+  await assertFails(forgedTsBatch.commit());
+
+  // 5. Adding an inactive student during a completed-session atomic edit -> FAILS (isOwnedActiveStudent)
+  const inactiveAddBatch = writeBatch(t1Db);
+  inactiveAddBatch.update(doc(t1Db, "attendanceSessions", sid), {
+    totalStudents: 3,
+    presentCount: 3,
+    lateCount: 0,
+    absentCount: 0,
+    revision: 2,
+    updatedAt: serverTimestamp(),
+  });
+  inactiveAddBatch.set(doc(t1Db, "attendanceSessions", sid, "entries", "stuInactive01"), {
+    studentId: "stuInactive01",
+    sessionId: sid,
+    classId: CLASS_1_ID,
+    teacherId: TEACHER_1.uid,
+    dateKey: TODAY_KEY,
+    studentName: "Inactive Student",
+    status: "present",
+    markedAt: serverTimestamp(),
+  });
+  await assertFails(inactiveAddBatch.commit());
+
+  // 6. Valid ATOMIC EDIT batch: update stu01 -> late AND add active stu03 + bump revision 1 -> 2 -> SUCCEEDS
   const editBatch = writeBatch(t1Db);
   editBatch.update(doc(t1Db, "attendanceSessions", sid), {
     totalStudents: 3,
@@ -833,17 +1070,106 @@ test("17. Completed sessions block duplicate creation, downgrade, and standalone
   });
   await assertSucceeds(editBatch.commit());
 
-  // 6. Teacher 2 cannot read or tamper with Teacher 1's session or entries
+  // 7. Deactivate stu02, then update stu02's existing historical entry in rev 2 -> 3 -> SUCCEEDS (isOwnedStudent)
+  await assertSucceeds(
+    updateDoc(doc(t1Db, "classes", CLASS_1_ID, "students", "stu02"), {
+      status: "inactive",
+      updatedAt: serverTimestamp(),
+    })
+  );
+  const deactivatedUpdateBatch = writeBatch(t1Db);
+  deactivatedUpdateBatch.update(doc(t1Db, "attendanceSessions", sid), {
+    totalStudents: 3,
+    presentCount: 1,
+    lateCount: 1,
+    absentCount: 1,
+    revision: 3,
+    updatedAt: serverTimestamp(),
+  });
+  deactivatedUpdateBatch.update(doc(t1Db, "attendanceSessions", sid, "entries", "stu02"), {
+    status: "absent",
+    markedAt: serverTimestamp(),
+  });
+  await assertSucceeds(deactivatedUpdateBatch.commit());
+
+  // 8. Stale revision (retrying revision 2 when server is at 3) and immutable field tampering -> FAIL
+  await assertFails(
+    updateDoc(doc(t1Db, "attendanceSessions", sid), {
+      notes: "Stale write",
+      revision: 2,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(t1Db, "attendanceSessions", sid), {
+      teacherId: TEACHER_2.uid,
+      revision: 4,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(t1Db, "attendanceSessions", sid), {
+      dateKey: "2026-05-14",
+      revision: 4,
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // 9. Teacher 2 cannot read, update, create against Teacher 1's class, or delete Teacher 1's session/entries
   await assertFails(getDoc(doc(t2Db, "attendanceSessions", sid)));
   await assertFails(getDoc(doc(t2Db, "attendanceSessions", sid, "entries", "stu01")));
+  await assertFails(
+    updateDoc(doc(t2Db, "attendanceSessions", sid), {
+      notes: "Tampered",
+      revision: 4,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(t2Db, "attendanceSessions", `${CLASS_1_ID}_2026-05-07`), {
+      sessionId: `${CLASS_1_ID}_2026-05-07`,
+      teacherId: TEACHER_2.uid,
+      classId: CLASS_1_ID,
+      className: "Hijacked",
+      dateKey: "2026-05-07",
+      totalStudents: 1,
+      presentCount: 1,
+      lateCount: 0,
+      absentCount: 0,
+      submissionStatus: "completed",
+      revision: 1,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
   await assertFails(deleteDoc(doc(t1Db, "attendanceSessions", sid)));
   await assertFails(deleteDoc(doc(t1Db, "attendanceSessions", sid, "entries", "stu01")));
 });
 
-test("18. Bulk atomic edit of 20 completed entries succeeds when chunked (15 + 5), fails in a single 20-entry batch", async () => {
+test("18. Bulk atomic edit of 20 completed entries tracks editInProgress cleanly and respects 20-call batch limit", async () => {
   const t1Db = testEnv.authenticatedContext(TEACHER_1.uid, { email: TEACHER_1.email }).firestore();
   const sid = `${CLASS_1_ID}_2026-05-14`;
   const all20 = makeStudentIds(20);
+
+  // Creating a brand-new session with editInProgress: true -> FAILS
+  await assertFails(
+    setDoc(doc(t1Db, "attendanceSessions", `${CLASS_1_ID}_2026-05-06`), {
+      sessionId: `${CLASS_1_ID}_2026-05-06`,
+      teacherId: TEACHER_1.uid,
+      classId: CLASS_1_ID,
+      className: "JSS 2A",
+      dateKey: "2026-05-06",
+      totalStudents: 1,
+      presentCount: 1,
+      lateCount: 0,
+      absentCount: 0,
+      submissionStatus: "completed",
+      editInProgress: true,
+      revision: 1,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
 
   // Seed completed 20-student session via rules-disabled helper
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
@@ -878,6 +1204,15 @@ test("18. Bulk atomic edit of 20 completed entries succeeds when chunked (15 + 5
     }
   });
 
+  // Non-boolean editInProgress -> FAILS
+  await assertFails(
+    updateDoc(doc(t1Db, "attendanceSessions", sid), {
+      editInProgress: "yes",
+      revision: 3,
+      updatedAt: serverTimestamp(),
+    })
+  );
+
   // Attempting all 20 edits in 1 batch -> 4 + 20 = 24 calls > 20 -> FAILS
   const tooBigBatch = writeBatch(t1Db);
   tooBigBatch.update(doc(t1Db, "attendanceSessions", sid), {
@@ -895,12 +1230,13 @@ test("18. Bulk atomic edit of 20 completed entries succeeds when chunked (15 + 5
   }
   await assertFails(tooBigBatch.commit());
 
-  // Chunked Edit Batch 1 (15 entries + revision 3 -> 4 + 15 = 19 calls <= 20) -> SUCCEEDS
+  // Chunked Edit Batch 1 (15 entries + revision 3 + editInProgress: true -> 4 + 15 = 19 calls <= 20) -> SUCCEEDS
   const editChunk1 = writeBatch(t1Db);
   editChunk1.update(doc(t1Db, "attendanceSessions", sid), {
     presentCount: 5,
     lateCount: 15,
     absentCount: 0,
+    editInProgress: true,
     revision: 3,
     updatedAt: serverTimestamp(),
   });
@@ -912,12 +1248,13 @@ test("18. Bulk atomic edit of 20 completed entries succeeds when chunked (15 + 5
   }
   await assertSucceeds(editChunk1.commit());
 
-  // Chunked Edit Batch 2 (5 entries + revision 4 -> 4 + 5 = 9 calls <= 20) -> SUCCEEDS
+  // Chunked Edit Batch 2 (5 entries + revision 4 + editInProgress: deleteField() -> 4 + 5 = 9 calls <= 20) -> SUCCEEDS
   const editChunk2 = writeBatch(t1Db);
   editChunk2.update(doc(t1Db, "attendanceSessions", sid), {
     presentCount: 0,
     lateCount: 20,
     absentCount: 0,
+    editInProgress: deleteField(),
     revision: 4,
     updatedAt: serverTimestamp(),
   });
@@ -928,4 +1265,87 @@ test("18. Bulk atomic edit of 20 completed entries succeeds when chunked (15 + 5
     });
   }
   await assertSucceeds(editChunk2.commit());
+});
+
+test("19. Non-existent attendanceSessions reads succeed for owner without cross-teacher existence oracle, and list queries remain scoped", async () => {
+  await seedTeacher2Profile();
+  const t1Db = testEnv.authenticatedContext(TEACHER_1.uid, { email: TEACHER_1.email }).firestore();
+  const t2Db = testEnv.authenticatedContext(TEACHER_2.uid, { email: TEACHER_2.email }).firestore();
+
+  const missingSid = `${CLASS_1_ID}_2026-05-20`;
+  const existingSid = `${CLASS_1_ID}_2026-05-19`;
+
+  // Seed one existing session for Teacher 1
+  const initBatch = writeBatch(t1Db);
+  initBatch.set(doc(t1Db, "attendanceSessions", existingSid), {
+    sessionId: existingSid,
+    teacherId: TEACHER_1.uid,
+    classId: CLASS_1_ID,
+    className: "JSS 2A",
+    dateKey: "2026-05-19",
+    totalStudents: 1,
+    presentCount: 1,
+    lateCount: 0,
+    absentCount: 0,
+    submissionStatus: "completed",
+    revision: 1,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  initBatch.set(doc(t1Db, "attendanceSessions", existingSid, "entries", "stu01"), {
+    studentId: "stu01",
+    sessionId: existingSid,
+    classId: CLASS_1_ID,
+    teacherId: TEACHER_1.uid,
+    dateKey: "2026-05-19",
+    studentName: "Student stu01",
+    status: "present",
+    markedAt: serverTimestamp(),
+  });
+  await assertSucceeds(initBatch.commit());
+
+  // Teacher 1 getDoc and tx.get on non-existent owned-class session -> SUCCEEDS (exists === false)
+  const missingSnap = await assertSucceeds(getDoc(doc(t1Db, "attendanceSessions", missingSid)));
+  assert.equal(missingSnap.exists(), false);
+
+  const txExisted = await assertSucceeds(
+    runTransaction(t1Db, async (tx) => {
+      const snap = await tx.get(doc(t1Db, "attendanceSessions", missingSid));
+      return snap.exists();
+    })
+  );
+  assert.equal(txExisted, false);
+
+  // Teacher 2 getDoc on BOTH existing and non-existent Teacher 1 sessions -> FAILS (zero existence oracle)
+  await assertFails(getDoc(doc(t2Db, "attendanceSessions", existingSid)));
+  await assertFails(getDoc(doc(t2Db, "attendanceSessions", missingSid)));
+
+  // Malformed or unknown-class session IDs -> FAIL even for Teacher 1
+  await assertFails(getDoc(doc(t1Db, "attendanceSessions", "unknownClass_2026-05-20")));
+  await assertFails(getDoc(doc(t1Db, "attendanceSessions", `${CLASS_1_ID}_extra_2026-05-20`)));
+
+  // Scoped list queries on attendanceSessions and entries succeed for owner; fail unscoped or for Teacher 2
+  await assertSucceeds(
+    getDocs(query(collection(t1Db, "attendanceSessions"), where("teacherId", "==", TEACHER_1.uid)))
+  );
+  await assertSucceeds(
+    getDocs(
+      query(
+        collection(t1Db, "attendanceSessions", existingSid, "entries"),
+        where("teacherId", "==", TEACHER_1.uid)
+      )
+    )
+  );
+  await assertFails(getDocs(collection(t1Db, "attendanceSessions")));
+  await assertFails(
+    getDocs(query(collection(t2Db, "attendanceSessions"), where("teacherId", "==", TEACHER_1.uid)))
+  );
+  await assertFails(
+    getDocs(
+      query(
+        collection(t2Db, "attendanceSessions", existingSid, "entries"),
+        where("teacherId", "==", TEACHER_1.uid)
+      )
+    )
+  );
 });

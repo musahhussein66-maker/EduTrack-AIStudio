@@ -16,7 +16,11 @@ import {
   partitionSessionsByStatus,
   computeEntryCounts,
   chunkArray,
+  assertUniqueStudentEntries,
+  mergeEntriesWithExisting,
+  planInProgressChunks,
   planAtomicEditBatches,
+  detectSessionCountMismatch,
   summarizeTodayAttendance,
 } from "../js/utils/attendance-stats.js";
 import {
@@ -68,10 +72,11 @@ test("isValidCalendarDateKey rejects impossible calendar dates, bad leap years, 
   assert.equal(daysInMonth(2026, 2), 28);
   assert.equal(daysInMonth(2026, 4), 30);
 
-  // Valid dates
+  // Valid dates (including leading-zero 08/09)
   assert.equal(isValidCalendarDateKey("2026-05-15", refNow), true);
   assert.equal(isValidCalendarDateKey("2026-05-16", refNow), true); // within +1d timezone tolerance
   assert.equal(isValidCalendarDateKey("2024-02-29", refNow), true); // valid leap day
+  assert.equal(isValidCalendarDateKey("2025-08-09", refNow), true);
 
   // Invalid / impossible calendar dates
   assert.equal(isValidCalendarDateKey("2026-02-31", refNow), false);
@@ -119,14 +124,15 @@ test("summarizeTodayAttendance returns honest zeros when empty and excludes in_p
 
   const mixed = [
     { submissionStatus: "completed", presentCount: 18, lateCount: 2, absentCount: 0 },
-    { submissionStatus: "in_progress", presentCount: 25, lateCount: 0, absentCount: 5 },
+    { submissionStatus: "in_progress", presentCount: 0, lateCount: 0, absentCount: 0, totalStudents: 0 },
+    { submissionStatus: "in_progress", presentCount: 15, lateCount: 0, absentCount: 0, totalStudents: 15 },
   ];
 
   const partitioned = partitionSessionsByStatus(mixed);
   assert.equal(partitioned.completed.length, 1);
-  assert.equal(partitioned.inProgress.length, 1);
+  assert.equal(partitioned.inProgress.length, 2);
 
-  // Finalized summary MUST exclude the in_progress session!
+  // Finalized summary MUST exclude all in_progress sessions (both 0-entry and partial)!
   assert.deepEqual(summarizeTodayAttendance(mixed), {
     classesRecorded: 1,
     presentCount: 18,
@@ -153,7 +159,97 @@ test("summarizeTodayAttendance aggregates multiple finalized attendance sessions
   });
 });
 
-test("chunkArray and planAtomicEditBatches chunk >15 edits with coherent running counts and revisions", () => {
+test("assertUniqueStudentEntries rejects duplicate or missing studentId values", () => {
+  assert.doesNotThrow(() =>
+    assertUniqueStudentEntries([
+      { studentId: "stu-1", status: "present" },
+      { studentId: "stu-2", status: "late" },
+    ])
+  );
+
+  assert.throws(
+    () =>
+      assertUniqueStudentEntries([
+        { studentId: "stu-1", status: "present" },
+        { studentId: "stu-1", status: "absent" },
+      ]),
+    (err) => err?.code === "edutrack/duplicate-student-entry" && err?.duplicateStudentId === "stu-1"
+  );
+
+  assert.throws(
+    () => assertUniqueStudentEntries([{ studentId: "  ", status: "present" }]),
+    (err) => err?.code === "edutrack/duplicate-student-entry"
+  );
+});
+
+test("mergeEntriesWithExisting and planInProgressChunks compute cumulative union counts and reject zero-entry finalization", () => {
+  // Path B starting from 0 saved entries -> 25 students (15 + 10)
+  const roll25 = Array.from({ length: 25 }, (_, i) => ({
+    studentId: `stu-${i + 1}`,
+    studentName: `Student ${i + 1}`,
+    status: i < 20 ? "present" : i < 23 ? "late" : "absent",
+    note: "",
+  }));
+
+  const pathB = planInProgressChunks([], roll25, 1, 15);
+  assert.equal(pathB.batches.length, 2);
+  assert.equal(pathB.totalUnionCount, 25);
+
+  // Chunk 1: rev 1 -> 2, in_progress, union count = 15 (NOT 25!)
+  assert.equal(pathB.batches[0].revision, 2);
+  assert.equal(pathB.batches[0].submissionStatus, "in_progress");
+  assert.equal(pathB.batches[0].isIntermediate, true);
+  assert.equal(pathB.batches[0].isFinal, false);
+  assert.deepEqual(pathB.batches[0].counts, {
+    presentCount: 15,
+    lateCount: 0,
+    absentCount: 0,
+    totalStudents: 15,
+  });
+
+  // Chunk 2 (final): rev 2 -> 3, completed, union count = 25 (15 + 10)
+  assert.equal(pathB.batches[1].revision, 3);
+  assert.equal(pathB.batches[1].submissionStatus, "completed");
+  assert.equal(pathB.batches[1].isIntermediate, false);
+  assert.equal(pathB.batches[1].isFinal, true);
+  assert.deepEqual(pathB.batches[1].counts, {
+    presentCount: 20,
+    lateCount: 3,
+    absentCount: 2,
+    totalStudents: 25,
+  });
+
+  // Resume when 15 entries are already saved and caller omits stu-1 while editing stu-2 and adding stu-16..20
+  const saved15 = roll25.slice(0, 15);
+  const callerSubset = [
+    { ...roll25[1], status: "late" }, // stu-2 changed present -> late
+    ...roll25.slice(15, 20), // stu-16..20 new (present)
+  ];
+  const merged = mergeEntriesWithExisting(saved15, callerSubset);
+  // stu-1 (omitted from callerSubset) MUST still be preserved in the 20-student union!
+  assert.equal(merged.unionEntries.length, 20);
+  assert.equal(merged.pendingOps.length, 6); // 1 update + 5 creates
+  assert.deepEqual(merged.finalCounts, {
+    presentCount: 19,
+    lateCount: 1,
+    absentCount: 0,
+    totalStudents: 20,
+  });
+
+  const resumed = planInProgressChunks(saved15, callerSubset, 2, 15);
+  assert.equal(resumed.batches.length, 1);
+  assert.equal(resumed.batches[0].revision, 3);
+  assert.equal(resumed.batches[0].submissionStatus, "completed");
+  assert.deepEqual(resumed.batches[0].counts, merged.finalCounts);
+
+  // Zero union entries MUST be rejected before finalization
+  assert.throws(
+    () => planInProgressChunks([], [], 1, 15),
+    (err) => err?.code === "edutrack/no-active-students"
+  );
+});
+
+test("chunkArray and planAtomicEditBatches chunk >15 edits with coherent running counts, revisions, and editInProgress flags", () => {
   assert.equal(MAX_ENTRIES_PER_BATCH, 15);
   assert.equal(chunkArray(Array.from({ length: 50 }, (_, i) => i), 15).length, 4);
 
@@ -174,9 +270,12 @@ test("chunkArray and planAtomicEditBatches chunk >15 edits with coherent running
   const batches = planAtomicEditBatches(existing, next, 2, 15);
   assert.equal(batches.length, 2);
 
-  // Batch 1: first 15 updates -> revision 3, 15 absent + 5 still present = 20 total
+  // Batch 1 (intermediate): rev 3, editInProgress = true, 15 absent + 5 still present = 20 total
   assert.equal(batches[0].revision, 3);
   assert.equal(batches[0].changes.length, 15);
+  assert.equal(batches[0].isIntermediate, true);
+  assert.equal(batches[0].isFinal, false);
+  assert.equal(batches[0].editInProgress, true);
   assert.deepEqual(batches[0].counts, {
     presentCount: 5,
     lateCount: 0,
@@ -184,10 +283,13 @@ test("chunkArray and planAtomicEditBatches chunk >15 edits with coherent running
     totalStudents: 20,
   });
 
-  // Batch 2: remaining 5 updates + 1 create -> revision 4, 1 present + 5 late + 15 absent = 21 total
+  // Batch 2 (final): rev 4, editInProgress = false, 1 present + 5 late + 15 absent = 21 total
   assert.equal(batches[1].revision, 4);
   assert.equal(batches[1].changes.length, 6);
   assert.equal(batches[1].changes[5].op, "create");
+  assert.equal(batches[1].isIntermediate, false);
+  assert.equal(batches[1].isFinal, true);
+  assert.equal(batches[1].editInProgress, false);
   assert.deepEqual(batches[1].counts, {
     presentCount: 1,
     lateCount: 5,
@@ -195,8 +297,54 @@ test("chunkArray and planAtomicEditBatches chunk >15 edits with coherent running
     totalStudents: 21,
   });
 
+  // Single-batch edit never sets editInProgress = true
+  const singleEdit = planAtomicEditBatches(
+    existing,
+    existing.map((e, i) => (i === 0 ? { ...e, status: "late" } : e)),
+    2,
+    15
+  );
+  assert.equal(singleEdit.length, 1);
+  assert.equal(singleEdit[0].isIntermediate, false);
+  assert.equal(singleEdit[0].isFinal, true);
+  assert.equal(singleEdit[0].editInProgress, false);
+
+  // Duplicate studentId rejected before batching
+  assert.throws(
+    () => planAtomicEditBatches(existing, [...existing, existing[0]], 2, 15),
+    (err) => err?.code === "edutrack/duplicate-student-entry"
+  );
+
   // No-op edit returns 0 batches
   assert.deepEqual(planAtomicEditBatches(existing, existing, 2, 15), []);
+});
+
+test("detectSessionCountMismatch flags drifted completed counts and ignores in_progress sessions", () => {
+  const entries = [
+    { studentId: "s1", status: "present" },
+    { studentId: "s2", status: "late" },
+  ];
+  assert.equal(
+    detectSessionCountMismatch(
+      { submissionStatus: "completed", presentCount: 1, lateCount: 1, absentCount: 0, totalStudents: 2 },
+      entries
+    ).hasMismatch,
+    false
+  );
+  assert.equal(
+    detectSessionCountMismatch(
+      { submissionStatus: "completed", presentCount: 2, lateCount: 0, absentCount: 0, totalStudents: 2 },
+      entries
+    ).hasMismatch,
+    true
+  );
+  assert.equal(
+    detectSessionCountMismatch(
+      { submissionStatus: "in_progress", presentCount: 0, lateCount: 0, absentCount: 0, totalStudents: 0 },
+      entries
+    ).hasMismatch,
+    false
+  );
 });
 
 test("computeEntryCounts tallies present, late, and absent accurately", () => {
@@ -255,6 +403,21 @@ test("validateClassForm, validateStudentForm, and validateAttendanceSubmission m
       now
     ).dateKey
   );
+  // Duplicate studentId rejected in form validator
+  assert.match(
+    validateAttendanceSubmission(
+      {
+        classId: "cls123",
+        dateKey: "2026-05-15",
+        entries: [
+          { studentId: "stu1", status: "present", note: "" },
+          { studentId: "stu1", status: "late", note: "" },
+        ],
+      },
+      now
+    ).entries,
+    /Duplicate/i
+  );
 });
 
 test("error mappers return safe user-facing messages", () => {
@@ -265,4 +428,7 @@ test("error mappers return safe user-facing messages", () => {
   assert.match(classErrorMessage({ code: "permission-denied" }), /permission/i);
   assert.match(attendanceErrorMessage({ code: "edutrack/session-already-completed" }), /Edit mode/i);
   assert.match(attendanceErrorMessage({ code: "edutrack/session-in-progress" }), /Resume/i);
+  assert.match(attendanceErrorMessage({ code: "edutrack/duplicate-student-entry" }), /Duplicate/i);
+  assert.match(attendanceErrorMessage({ code: "edutrack/session-conflict" }), /another tab or device/i);
+  assert.match(attendanceErrorMessage({ code: "edutrack/partial-edit-interrupted" }), /Only part/i);
 });

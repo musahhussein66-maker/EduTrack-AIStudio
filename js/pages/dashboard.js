@@ -21,8 +21,9 @@ import {
 import {
   ATTENDANCE_STATUS,
   SESSION_STATUS,
-  getAttendanceSession,
+  getAttendanceSessionFromServer,
   listSessionEntries,
+  listSessionEntriesFromServer,
   listTodayAttendanceSessions,
   listRecentAttendanceSessions,
   submitNewAttendance,
@@ -50,6 +51,7 @@ import {
   buildSessionId,
   partitionSessionsByStatus,
   computeEntryCounts,
+  detectSessionCountMismatch,
   summarizeTodayAttendance,
 } from "../utils/attendance-stats.js";
 import {
@@ -148,6 +150,7 @@ const markAllPresentBtn = document.querySelector("#mark-all-present-btn");
 const attendanceSheet = document.querySelector("#attendance-sheet");
 const attendanceNotesInput = document.querySelector("#attendance-session-notes");
 const attendanceSubmitBtn = document.querySelector("#attendance-submit-btn");
+const attendanceConfirmClearBtn = document.querySelector("#attendance-confirm-clear-btn");
 const attendanceProgressHint = document.querySelector("#attendance-progress-hint");
 
 // History view elements
@@ -206,11 +209,23 @@ function showTypedAlert(box, message, variant = "error") {
   box.hidden = false;
 }
 
-function makeSessionStatusBadge(submissionStatus) {
-  if (submissionStatus === SESSION_STATUS.IN_PROGRESS) {
+function makeSessionStatusBadge(session) {
+  const status = typeof session === "string" ? session : session?.submissionStatus;
+  const editInProgress = typeof session === "object" && Boolean(session?.editInProgress);
+  if (status === SESSION_STATUS.IN_PROGRESS) {
     return el("span", "status-badge status-badge--in-progress", "In progress · Incomplete");
   }
+  if (editInProgress) {
+    return el("span", "status-badge status-badge--in-progress", "Completed · Edit interrupted");
+  }
   return el("span", "status-badge status-badge--completed", "Completed");
+}
+
+function formatInProgressSavedCount(session) {
+  const saved = Number(session?.totalStudents) || 0;
+  return saved === 0
+    ? "0 entries saved so far"
+    : `${saved} ${saved === 1 ? "entry" : "entries"} saved so far`;
 }
 
 function setDrawerOpen(open) {
@@ -332,20 +347,43 @@ function renderDashboardOverview() {
     }
   }
 
-  // Distinct incomplete submission banner
+  // Distinct incomplete submission / interrupted bulk-edit banner
+  const firstInterruptedEdit =
+    state.todaySessions.find((s) => s.submissionStatus === SESSION_STATUS.COMPLETED && s.editInProgress) ||
+    state.recentSessions.find((s) => s.submissionStatus === SESSION_STATUS.COMPLETED && s.editInProgress) ||
+    null;
+
   if (dashboardInProgressBanner) {
     if (firstIncomplete) {
+      const savedCount = Number(firstIncomplete.totalStudents) || 0;
       dashboardInProgressBanner.hidden = false;
       if (dashboardInProgressTitle) {
         dashboardInProgressTitle.textContent = `Incomplete attendance: ${firstIncomplete.className} (${formatDateKeyLabel(firstIncomplete.dateKey)})`;
       }
       if (dashboardInProgressDesc) {
         dashboardInProgressDesc.textContent =
-          "This multi-batch submission is still in_progress and is NOT counted as finalized attendance until resumed and completed.";
+          savedCount === 0
+            ? "Submission started with 0 student entries saved so far. Not counted in finalized attendance until resumed and completed."
+            : `${savedCount} student ${savedCount === 1 ? "entry" : "entries"} saved so far (incomplete). Not counted in finalized attendance until resumed and completed.`;
       }
       if (dashboardResumeBtn) {
+        dashboardResumeBtn.textContent = "Resume submission";
         dashboardResumeBtn.dataset.classId = firstIncomplete.classId;
         dashboardResumeBtn.dataset.dateKey = firstIncomplete.dateKey;
+      }
+    } else if (firstInterruptedEdit) {
+      dashboardInProgressBanner.hidden = false;
+      if (dashboardInProgressTitle) {
+        dashboardInProgressTitle.textContent = `Edit interrupted: ${firstInterruptedEdit.className} (${formatDateKeyLabel(firstInterruptedEdit.dateKey)})`;
+      }
+      if (dashboardInProgressDesc) {
+        dashboardInProgressDesc.textContent =
+          "A previous multi-batch edit stopped before finishing. Review the saved server attendance state and either re-apply remaining changes or confirm the saved roll.";
+      }
+      if (dashboardResumeBtn) {
+        dashboardResumeBtn.textContent = "Review saved edit";
+        dashboardResumeBtn.dataset.classId = firstInterruptedEdit.classId;
+        dashboardResumeBtn.dataset.dateKey = firstInterruptedEdit.dateKey;
       }
     } else {
       dashboardInProgressBanner.hidden = true;
@@ -405,26 +443,32 @@ function renderDashboardOverview() {
       dashboardRecentEmpty.hidden = true;
       for (const session of state.recentSessions.slice(0, 5)) {
         const isIncomplete = session.submissionStatus === SESSION_STATUS.IN_PROGRESS;
+        const isInterruptedEdit = !isIncomplete && Boolean(session.editInProgress);
         const item = el(
           "div",
-          isIncomplete ? "compact-item compact-item--in-progress" : "compact-item"
+          isIncomplete || isInterruptedEdit ? "compact-item compact-item--in-progress" : "compact-item"
         );
         const main = el("div", "compact-item__main");
         const titleRow = el("div", "session-card__title-row");
         titleRow.append(
           el("span", "compact-item__title", session.className || "Class"),
-          makeSessionStatusBadge(session.submissionStatus)
+          makeSessionStatusBadge(session)
         );
-        const subText = isIncomplete
-          ? `${formatDateKeyLabel(session.dateKey)} · Submission interrupted — resume to finalize`
-          : `${formatDateKeyLabel(session.dateKey)} · ${session.presentCount} P · ${session.lateCount} L · ${session.absentCount} A (Rev ${session.revision || 1})`;
+        let subText;
+        if (isIncomplete) {
+          subText = `${formatDateKeyLabel(session.dateKey)} · ${formatInProgressSavedCount(session)} — incomplete, resume to finalize`;
+        } else if (isInterruptedEdit) {
+          subText = `${formatDateKeyLabel(session.dateKey)} · ${session.presentCount} P · ${session.lateCount} L · ${session.absentCount} A (Rev ${session.revision || 1}) · Previous bulk edit interrupted`;
+        } else {
+          subText = `${formatDateKeyLabel(session.dateKey)} · ${session.presentCount} P · ${session.lateCount} L · ${session.absentCount} A (Rev ${session.revision || 1})`;
+        }
         main.append(titleRow, el("div", "compact-item__sub", subText));
 
         const actions = el("div", "compact-item__actions");
         const actionBtn = el(
           "button",
           "btn btn--ghost btn--xs",
-          isIncomplete ? "Resume" : "Edit"
+          isIncomplete ? "Resume" : isInterruptedEdit ? "Review" : "Edit"
         );
         actionBtn.type = "button";
         actionBtn.addEventListener("click", () =>
@@ -815,12 +859,12 @@ async function loadAttendanceWorkspace(classId, dateKey) {
     const sessionId = buildSessionId(classId, dateKey);
     const [activeStudents, existingSession] = await Promise.all([
       listClassStudents(state.profile.uid, classId, { activeOnly: true }),
-      getAttendanceSession(sessionId),
+      getAttendanceSessionFromServer(sessionId),
     ]);
 
     let existingEntries = [];
     if (existingSession) {
-      existingEntries = await listSessionEntries(state.profile.uid, sessionId);
+      existingEntries = await listSessionEntriesFromServer(state.profile.uid, sessionId);
     }
 
     state.attendance.session = existingSession;
@@ -841,7 +885,6 @@ async function loadAttendanceWorkspace(classId, dateKey) {
       return;
     }
 
-    const existingMap = new Map(existingEntries.map((e) => [e.studentId, e]));
     const mergedRows = [];
     const seenIds = new Set();
 
@@ -879,11 +922,19 @@ async function loadAttendanceWorkspace(classId, dateKey) {
       attendanceNotesInput.value = existingSession?.notes || "";
     }
 
-    // Distinct visual states for New vs In-Progress vs Completed Edit
+    // Distinct visual states for New vs In-Progress vs Completed (Clean / Interrupted Edit)
     const setSubmitLabel = (label) => {
       if (!attendanceSubmitBtn) return;
       attendanceSubmitBtn.textContent = label;
       attendanceSubmitBtn.dataset.label = label;
+    };
+    const setConfirmClearState = (visible, label = "") => {
+      if (!attendanceConfirmClearBtn) return;
+      attendanceConfirmClearBtn.hidden = !visible;
+      if (visible && label) {
+        attendanceConfirmClearBtn.textContent = label;
+        attendanceConfirmClearBtn.dataset.label = label;
+      }
     };
 
     if (!existingSession) {
@@ -892,29 +943,58 @@ async function loadAttendanceWorkspace(classId, dateKey) {
         attendanceModeBadge.textContent = "New daily roll";
       }
       setSubmitLabel("Submit attendance");
+      setConfirmClearState(false);
     } else if (existingSession.submissionStatus === SESSION_STATUS.IN_PROGRESS) {
+      const savedCount = existingEntries.length;
       if (attendanceModeBadge) {
         attendanceModeBadge.className = "status-badge status-badge--in-progress";
         attendanceModeBadge.textContent = "In progress · Incomplete";
       }
       setSubmitLabel("Resume & finalize attendance");
+      setConfirmClearState(false);
       showTypedAlert(
         attendanceAlert,
-        "This submission is currently in_progress (interrupted before completion) and is NOT counted as finalized attendance. Review marks and click “Resume & finalize attendance”.",
+        savedCount === 0
+          ? "This submission is currently in_progress with 0 student entries saved so far (interrupted before entries were written) and is NOT counted as finalized attendance. Review marks and click “Resume & finalize attendance”."
+          : `This submission is currently in_progress with ${savedCount} student ${savedCount === 1 ? "entry" : "entries"} saved so far and is NOT counted as finalized attendance. Review marks and click “Resume & finalize attendance”.`,
         "warn"
       );
     } else {
       const rev = Number(existingSession.revision) || 1;
-      if (attendanceModeBadge) {
-        attendanceModeBadge.className = "status-badge status-badge--completed";
-        attendanceModeBadge.textContent = `Completed · Revision ${rev} (Edit mode)`;
-      }
-      setSubmitLabel(`Save atomic edit (Revision ${rev + 1})`);
-      showTypedAlert(
-        attendanceAlert,
-        `Attendance for this class and date is already finalized (Revision ${rev}). Accidental duplicate submissions are blocked; saving here will atomically update modified entries and increment the session to Revision ${rev + 1}.`,
-        "info"
+      const isInterruptedEdit = Boolean(existingSession.editInProgress);
+      const { hasMismatch, expectedCounts } = detectSessionCountMismatch(
+        existingSession,
+        existingEntries
       );
+
+      if (isInterruptedEdit) {
+        if (attendanceModeBadge) {
+          attendanceModeBadge.className = "status-badge status-badge--in-progress";
+          attendanceModeBadge.textContent = `Completed · Edit interrupted (Rev ${rev})`;
+        }
+        setSubmitLabel(`Save atomic edit (Revision ${rev + 1})`);
+        setConfirmClearState(true, `Confirm saved attendance & clear warning (Revision ${rev + 1})`);
+        showTypedAlert(
+          attendanceAlert,
+          `A previous multi-batch edit stopped before finishing (Revision ${rev}). This form shows only the last saved server state—any unsubmitted changes from the interrupted attempt were not saved. Re-apply any remaining changes and click “Save atomic edit (Revision ${rev + 1})”, or click “Confirm saved attendance & clear warning” if the saved entries are correct.`,
+          "warn"
+        );
+      } else {
+        if (attendanceModeBadge) {
+          attendanceModeBadge.className = "status-badge status-badge--completed";
+          attendanceModeBadge.textContent = `Completed · Revision ${rev} (Edit mode)`;
+        }
+        setSubmitLabel(`Save atomic edit (Revision ${rev + 1})`);
+        setConfirmClearState(false);
+        const mismatchNote = hasMismatch
+          ? ` Notice: stored summary counts differ from the ${expectedCounts.totalStudents} saved entries (${expectedCounts.presentCount} P / ${expectedCounts.lateCount} L / ${expectedCounts.absentCount} A); saving an edit will reconcile summary totals.`
+          : "";
+        showTypedAlert(
+          attendanceAlert,
+          `Attendance for this class and date is already finalized (Revision ${rev}). Accidental duplicate submissions are blocked; saving here will atomically update modified entries and increment the session to Revision ${rev + 1}.${mismatchNote}`,
+          hasMismatch ? "warn" : "info"
+        );
+      }
     }
 
     if (attendanceEmpty) attendanceEmpty.hidden = true;
@@ -964,9 +1044,10 @@ function renderHistoryList() {
 
   for (const session of filtered) {
     const isIncomplete = session.submissionStatus === SESSION_STATUS.IN_PROGRESS;
+    const isInterruptedEdit = !isIncomplete && Boolean(session.editInProgress);
     const card = el(
       "article",
-      isIncomplete ? "session-card session-card--in-progress" : "session-card"
+      isIncomplete || isInterruptedEdit ? "session-card session-card--in-progress" : "session-card"
     );
 
     const row = el("div", "session-row");
@@ -974,13 +1055,18 @@ function renderHistoryList() {
     const titleRow = el("div", "session-card__title-row");
     titleRow.append(
       el("span", "session-card__title", `${session.className} · ${formatDateKeyLabel(session.dateKey)}`),
-      makeSessionStatusBadge(session.submissionStatus),
+      makeSessionStatusBadge(session),
       el("span", "pill-badge pill-badge--muted", `Rev ${session.revision || 1}`)
     );
 
-    const metaText = isIncomplete
-      ? "Incomplete submission — not counted in finalized attendance totals until resumed."
-      : `${session.presentCount} Present · ${session.lateCount} Late · ${session.absentCount} Absent (${session.totalStudents} total)${session.notes ? ` · Note: ${session.notes}` : ""}`;
+    let metaText;
+    if (isIncomplete) {
+      metaText = `${formatInProgressSavedCount(session)} — incomplete submission, not counted in finalized attendance until resumed.`;
+    } else if (isInterruptedEdit) {
+      metaText = `${session.presentCount} Present · ${session.lateCount} Late · ${session.absentCount} Absent (${session.totalStudents} total) · Previous bulk edit interrupted — review saved entries`;
+    } else {
+      metaText = `${session.presentCount} Present · ${session.lateCount} Late · ${session.absentCount} Absent (${session.totalStudents} total)${session.notes ? ` · Note: ${session.notes}` : ""}`;
+    }
     left.append(titleRow, el("div", "session-card__meta", metaText));
 
     const actions = el("div", "compact-item__actions");
@@ -1028,8 +1114,8 @@ function renderHistoryList() {
 
     const editOrResumeBtn = el(
       "button",
-      isIncomplete ? "btn btn--primary btn--xs" : "btn btn--ghost btn--xs",
-      isIncomplete ? "Resume submission" : "Edit attendance"
+      isIncomplete || isInterruptedEdit ? "btn btn--primary btn--xs" : "btn btn--ghost btn--xs",
+      isIncomplete ? "Resume submission" : isInterruptedEdit ? "Review saved edit" : "Edit attendance"
     );
     editOrResumeBtn.type = "button";
     editOrResumeBtn.addEventListener("click", () =>
@@ -1382,7 +1468,6 @@ function bindAttendanceAndHistory() {
           savedSession = await editCompletedAttendance({
             teacherId: state.profile.uid,
             session: existingSession,
-            existingEntries: state.attendance.existingEntries,
             nextEntries: entries,
             className: selectedClass?.name || existingSession.className,
             notes,
@@ -1398,13 +1483,52 @@ function bindAttendanceAndHistory() {
           "success"
         );
       } catch (err) {
-        showTypedAlert(attendanceAlert, attendanceErrorMessage(err), "error");
-        // Refresh session state in case a >15-student submission stopped in_progress mid-way
+        const errorText = err?.partialEditCommitted
+          ? `Saved ${err.savedChanges} of ${err.totalChanges} changes before an error occurred. The remaining ${err.remainingChanges} changes were NOT saved. Reloaded the current saved server state—review entries below before continuing.`
+          : attendanceErrorMessage(err);
+        // Refresh session state from server after conflict, partial edit, or interrupted >15 submission
         await refreshAttendanceSessions().catch(() => {});
         await loadAttendanceWorkspace(classId, dateKey).catch(() => {});
+        showTypedAlert(attendanceAlert, errorText, "error");
       } finally {
         setBusy(attendanceSubmitBtn, false);
         if (attendanceProgressHint) attendanceProgressHint.textContent = "";
+      }
+    });
+  }
+
+  if (attendanceConfirmClearBtn) {
+    attendanceConfirmClearBtn.addEventListener("click", async () => {
+      const existingSession = state.attendance.session;
+      const classId = attendanceClassSelect?.value || "";
+      const dateKey = attendanceDateInput?.value || formatLocalDateKey();
+      if (!existingSession || !existingSession.editInProgress) return;
+
+      hideAlert(attendanceAlert);
+      setBusy(attendanceConfirmClearBtn, true, "Confirming…");
+      try {
+        const selectedClass = state.classes.find((c) => c.classId === classId);
+        const savedSession = await editCompletedAttendance({
+          teacherId: state.profile.uid,
+          session: existingSession,
+          nextEntries: state.attendance.existingEntries,
+          className: selectedClass?.name || existingSession.className,
+          notes: attendanceNotesInput?.value || existingSession.notes || "",
+          confirmClearInterruptedEdit: true,
+        });
+        await refreshAttendanceSessions();
+        await loadAttendanceWorkspace(classId, dateKey);
+        showTypedAlert(
+          attendanceAlert,
+          `Saved attendance confirmed and warning cleared (Completed · Revision ${savedSession?.revision || 1}).`,
+          "success"
+        );
+      } catch (err) {
+        await refreshAttendanceSessions().catch(() => {});
+        await loadAttendanceWorkspace(classId, dateKey).catch(() => {});
+        showTypedAlert(attendanceAlert, attendanceErrorMessage(err), "error");
+      } finally {
+        setBusy(attendanceConfirmClearBtn, false);
       }
     });
   }

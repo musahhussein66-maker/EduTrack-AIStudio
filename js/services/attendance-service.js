@@ -1,17 +1,21 @@
 /**
- * EduTrack — Teacher-owned daily attendance service (Stage 2B).
+ * EduTrack — Teacher-owned daily attendance service (Stage 2B Remediated).
  *
  * Enforces deterministic daily session IDs ({classId}_{YYYY-MM-DD}),
  * atomic single-batch writes for <= 15 students (4 + N <= 19 calls),
- * resumable chunked writes (in_progress -> chunks <= 15 -> completed) for > 15
- * students, and atomic revision-coupled edits on completed sessions.
+ * zero-count initial 'in_progress' creation + revision-coupled atomic chunks
+ * (<= 15 entries, 4 + K <= 19 calls) for > 15 students and resumes,
+ * server-verified reads for resume/edit flows, duplicate studentId rejection,
+ * and explicit 'editInProgress' tracking for interrupted multi-batch edits.
  */
 import {
   db,
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
+  getDocsFromServer,
   updateDoc,
   deleteField,
   query,
@@ -24,9 +28,10 @@ import {
 } from "../firebase.js";
 import {
   MAX_ENTRIES_PER_BATCH,
+  assertUniqueStudentEntries,
   buildSessionId,
-  chunkArray,
   computeEntryCounts,
+  planInProgressChunks,
   planAtomicEditBatches,
 } from "../utils/attendance-stats.js";
 
@@ -43,7 +48,7 @@ export const SESSION_STATUS = Object.freeze({
 
 function buildEntryCreatePayload({ teacherId, classId, sessionId, dateKey, entry }) {
   const payload = {
-    studentId: entry.studentId,
+    studentId: String(entry.studentId).trim(),
     sessionId,
     classId,
     teacherId,
@@ -73,6 +78,12 @@ export async function getAttendanceSession(sessionId) {
   return snap.exists() ? { ...snap.data(), sessionId: snap.id } : null;
 }
 
+/** Fetch a single attendance session strictly from the Firestore server (bypasses local cache). */
+export async function getAttendanceSessionFromServer(sessionId) {
+  const snap = await getDocFromServer(doc(db, "attendanceSessions", sessionId));
+  return snap.exists() ? { ...snap.data(), sessionId: snap.id } : null;
+}
+
 /** List all student entries for a teacher-owned attendance session, ordered by student name. */
 export async function listSessionEntries(teacherId, sessionId) {
   const q = query(
@@ -81,6 +92,17 @@ export async function listSessionEntries(teacherId, sessionId) {
     orderBy("studentName", "asc")
   );
   const snap = await getDocs(q);
+  return snap.docs.map((d) => ({ ...d.data(), studentId: d.id }));
+}
+
+/** List all student entries strictly from the Firestore server (bypasses local cache). */
+export async function listSessionEntriesFromServer(teacherId, sessionId) {
+  const q = query(
+    collection(db, "attendanceSessions", sessionId, "entries"),
+    where("teacherId", "==", teacherId),
+    orderBy("studentName", "asc")
+  );
+  const snap = await getDocsFromServer(q);
   return snap.docs.map((d) => ({ ...d.data(), studentId: d.id }));
 }
 
@@ -124,10 +146,12 @@ export async function listRecentAttendanceSessions(
 
 /**
  * Submit a brand-new daily attendance session for a class.
- * - Rejects duplicates if a session already exists for {classId}_{dateKey}.
+ * - Rejects empty or duplicate studentId entries before counting or writing.
+ * - Rejects duplicates if a session already exists on the server for {classId}_{dateKey}.
  * - <= 15 students: single atomic writeBatch creating completed session + all entries (4 + N <= 19 calls).
- * - > 15 students: transaction creates 'in_progress' session (2 calls), writes entry chunks <= 15
- *   (3 + K <= 18 calls/chunk), then finalizes to 'completed' (2 calls).
+ * - > 15 students: transaction creates zero-count 'in_progress' session (revision: 1),
+ *   then writes revision-coupled atomic chunks <= 15 (4 + K <= 19 calls/chunk) with cumulative
+ *   union counts, transitioning to 'completed' atomically on the final chunk.
  */
 export async function submitNewAttendance({
   teacherId,
@@ -141,15 +165,15 @@ export async function submitNewAttendance({
   if (!Array.isArray(entries) || entries.length === 0) {
     throw Object.assign(new Error("No active students"), { code: "edutrack/no-active-students" });
   }
+  assertUniqueStudentEntries(entries);
 
   const sessionId = buildSessionId(classId, dateKey);
   const sessionRef = doc(db, "attendanceSessions", sessionId);
   const cleanClassName = String(className ?? "").trim();
   const cleanNotes = String(notes ?? "").trim();
-  const counts = computeEntryCounts(entries);
 
-  // Guard against accidental duplicate submission before writing.
-  const existing = await getAttendanceSession(sessionId);
+  // Server-verified pre-check against accidental duplicate submission.
+  const existing = await getAttendanceSessionFromServer(sessionId);
   if (existing) {
     if (existing.submissionStatus === SESSION_STATUS.IN_PROGRESS) {
       throw Object.assign(new Error("Session in progress"), {
@@ -163,29 +187,33 @@ export async function submitNewAttendance({
     });
   }
 
-  const baseSessionDoc = {
-    sessionId,
-    teacherId,
-    classId,
-    className: cleanClassName,
-    dateKey,
-    ...counts,
-    revision: 1,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-  if (cleanNotes) baseSessionDoc.notes = cleanNotes;
-
   // Path A: <= 15 students — single atomic batch (4 + N <= 19 calls).
   if (entries.length <= MAX_ENTRIES_PER_BATCH) {
-    const batch = writeBatch(db);
-    batch.set(sessionRef, {
-      ...baseSessionDoc,
+    const counts = computeEntryCounts(entries);
+    if (counts.totalStudents < 1) {
+      throw Object.assign(new Error("No active students"), { code: "edutrack/no-active-students" });
+    }
+
+    const sessionPayload = {
+      sessionId,
+      teacherId,
+      classId,
+      className: cleanClassName,
+      dateKey,
+      ...counts,
       submissionStatus: SESSION_STATUS.COMPLETED,
-    });
+      revision: 1,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (cleanNotes) sessionPayload.notes = cleanNotes;
+
+    const batch = writeBatch(db);
+    batch.set(sessionRef, sessionPayload);
 
     for (const entry of entries) {
-      const entryRef = doc(db, "attendanceSessions", sessionId, "entries", entry.studentId);
+      const cleanId = String(entry.studentId).trim();
+      const entryRef = doc(db, "attendanceSessions", sessionId, "entries", cleanId);
       batch.set(
         entryRef,
         buildEntryCreatePayload({ teacherId, classId, sessionId, dateKey, entry })
@@ -193,10 +221,13 @@ export async function submitNewAttendance({
     }
 
     await batch.commit();
-    return getAttendanceSession(sessionId);
+    return getAttendanceSessionFromServer(sessionId);
   }
 
-  // Path B: > 15 students — transactional 'in_progress' create -> chunks <= 15 -> 'completed'.
+  // Path B: > 15 students — transaction creates zero-count 'in_progress' session (revision 1),
+  // followed by revision-coupled chunks (<= 15 entries) updating cumulative union counts atomically.
+  const { batches } = planInProgressChunks([], entries, 1, MAX_ENTRIES_PER_BATCH);
+
   await runTransaction(db, async (tx) => {
     const snap = await tx.get(sessionRef);
     if (snap.exists()) {
@@ -210,41 +241,66 @@ export async function submitNewAttendance({
       });
     }
     tx.set(sessionRef, {
-      ...baseSessionDoc,
+      sessionId,
+      teacherId,
+      classId,
+      className: cleanClassName,
+      dateKey,
+      totalStudents: 0,
+      presentCount: 0,
+      lateCount: 0,
+      absentCount: 0,
       submissionStatus: SESSION_STATUS.IN_PROGRESS,
+      revision: 1,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     });
   });
 
-  const chunks = chunkArray(entries, MAX_ENTRIES_PER_BATCH);
   let savedCount = 0;
-  for (let i = 0; i < chunks.length; i += 1) {
+  for (let i = 0; i < batches.length; i += 1) {
+    const plan = batches[i];
     const batch = writeBatch(db);
-    for (const entry of chunks[i]) {
-      const entryRef = doc(db, "attendanceSessions", sessionId, "entries", entry.studentId);
+
+    const sessionUpdate = {
+      ...plan.counts,
+      submissionStatus: plan.submissionStatus,
+      revision: plan.revision,
+      updatedAt: serverTimestamp(),
+    };
+    if (plan.isFinal && cleanNotes) {
+      sessionUpdate.notes = cleanNotes;
+    }
+    batch.update(sessionRef, sessionUpdate);
+
+    for (const op of plan.changes) {
+      const entryRef = doc(db, "attendanceSessions", sessionId, "entries", op.entry.studentId);
       batch.set(
         entryRef,
-        buildEntryCreatePayload({ teacherId, classId, sessionId, dateKey, entry })
+        buildEntryCreatePayload({ teacherId, classId, sessionId, dateKey, entry: op.entry })
       );
     }
+
     await batch.commit();
-    savedCount += chunks[i].length;
+    savedCount += plan.changes.length;
     if (typeof onProgress === "function") {
-      onProgress({ saved: savedCount, total: entries.length, chunk: i + 1, chunks: chunks.length });
+      onProgress({
+        saved: savedCount,
+        total: entries.length,
+        chunk: i + 1,
+        chunks: batches.length,
+      });
     }
   }
 
-  await updateDoc(sessionRef, {
-    submissionStatus: SESSION_STATUS.COMPLETED,
-    revision: 2,
-    updatedAt: serverTimestamp(),
-  });
-
-  return getAttendanceSession(sessionId);
+  return getAttendanceSessionFromServer(sessionId);
 }
 
 /**
- * Resume an interrupted 'in_progress' attendance submission, writing remaining or updated
- * student entries in <= 15-entry chunks before finalizing submissionStatus to 'completed'.
+ * Resume an interrupted 'in_progress' attendance submission using fresh server state.
+ * Computes cumulative union counts across all previously saved entries plus pending
+ * entries, writes revision-coupled chunks (<= 15 entries, 4 + K <= 19 calls), and
+ * finalizes 'completed' atomically on the final chunk. Rejects finalizing with zero entries.
  */
 export async function resumeInProgressAttendance({
   teacherId,
@@ -254,47 +310,87 @@ export async function resumeInProgressAttendance({
   notes = "",
   onProgress,
 }) {
-  if (!session || session.submissionStatus !== SESSION_STATUS.IN_PROGRESS) {
+  if (!session?.sessionId || session.submissionStatus !== SESSION_STATUS.IN_PROGRESS) {
     throw Object.assign(new Error("Session is not in progress"), {
       code: "edutrack/session-already-completed",
     });
   }
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw Object.assign(new Error("No active students"), { code: "edutrack/no-active-students" });
+  }
+  assertUniqueStudentEntries(entries);
 
   const sessionId = session.sessionId;
   const sessionRef = doc(db, "attendanceSessions", sessionId);
-  const existingEntries = await listSessionEntries(teacherId, sessionId);
-  const existingMap = new Map(existingEntries.map((e) => [e.studentId, e]));
 
-  const pendingOps = [];
-  for (const entry of entries) {
-    const prev = existingMap.get(entry.studentId);
-    const cleanNote = String(entry.note ?? "").trim();
-    const cleanName = String(entry.studentName ?? "").trim();
-    if (!prev) {
-      pendingOps.push({ op: "create", entry });
-    } else if (
-      prev.status !== entry.status ||
-      String(prev.note ?? "").trim() !== cleanNote ||
-      prev.studentName !== cleanName
-    ) {
-      pendingOps.push({ op: "update", entry });
-    }
+  // Always read authoritative server state before planning resume chunks.
+  const [freshSession, freshExistingEntries] = await Promise.all([
+    getAttendanceSessionFromServer(sessionId),
+    listSessionEntriesFromServer(teacherId, sessionId),
+  ]);
+
+  if (!freshSession) {
+    throw Object.assign(new Error("Session does not exist"), {
+      code: "edutrack/session-conflict",
+    });
+  }
+  if (freshSession.submissionStatus !== SESSION_STATUS.IN_PROGRESS) {
+    throw Object.assign(new Error("Session already completed"), {
+      code: "edutrack/session-already-completed",
+      session: freshSession,
+    });
   }
 
-  const chunks = chunkArray(pendingOps, MAX_ENTRIES_PER_BATCH);
-  let savedCount = entries.length - pendingOps.length;
-  for (let i = 0; i < chunks.length; i += 1) {
+  const { batches, finalCounts, totalUnionCount } = planInProgressChunks(
+    freshExistingEntries,
+    entries,
+    freshSession.revision,
+    MAX_ENTRIES_PER_BATCH
+  );
+
+  const cleanClassName = String(className || freshSession.className || "").trim();
+  const cleanNotes = String(notes ?? "").trim();
+
+  // If all entries were already committed prior to interruption, finalize with union counts.
+  if (batches.length === 0) {
+    await updateDoc(sessionRef, {
+      className: cleanClassName,
+      ...finalCounts,
+      notes: cleanNotes ? cleanNotes : deleteField(),
+      submissionStatus: SESSION_STATUS.COMPLETED,
+      revision: (Number(freshSession.revision) || 1) + 1,
+      updatedAt: serverTimestamp(),
+    });
+    return getAttendanceSessionFromServer(sessionId);
+  }
+
+  let savedCount = freshExistingEntries.length;
+  for (let i = 0; i < batches.length; i += 1) {
+    const plan = batches[i];
     const batch = writeBatch(db);
-    for (const item of chunks[i]) {
+
+    const sessionUpdate = {
+      ...plan.counts,
+      submissionStatus: plan.submissionStatus,
+      revision: plan.revision,
+      updatedAt: serverTimestamp(),
+    };
+    if (plan.isFinal) {
+      sessionUpdate.className = cleanClassName;
+      sessionUpdate.notes = cleanNotes ? cleanNotes : deleteField();
+    }
+    batch.update(sessionRef, sessionUpdate);
+
+    for (const item of plan.changes) {
       const entryRef = doc(db, "attendanceSessions", sessionId, "entries", item.entry.studentId);
       if (item.op === "create") {
         batch.set(
           entryRef,
           buildEntryCreatePayload({
             teacherId,
-            classId: session.classId,
+            classId: freshSession.classId,
             sessionId,
-            dateKey: session.dateKey,
+            dateKey: freshSession.dateKey,
             entry: item.entry,
           })
         );
@@ -302,66 +398,103 @@ export async function resumeInProgressAttendance({
         batch.update(entryRef, buildEntryUpdatePayload(item.entry));
       }
     }
+
     await batch.commit();
-    savedCount += chunks[i].length;
+    savedCount = plan.counts.totalStudents;
     if (typeof onProgress === "function") {
-      onProgress({ saved: savedCount, total: entries.length, chunk: i + 1, chunks: chunks.length });
+      onProgress({
+        saved: savedCount,
+        total: totalUnionCount,
+        chunk: i + 1,
+        chunks: batches.length,
+      });
     }
   }
 
-  const counts = computeEntryCounts(entries);
-  const cleanNotes = String(notes ?? "").trim();
-  await updateDoc(sessionRef, {
-    className: String(className || session.className || "").trim(),
-    ...counts,
-    notes: cleanNotes ? cleanNotes : deleteField(),
-    submissionStatus: SESSION_STATUS.COMPLETED,
-    revision: (Number(session.revision) || 1) + 1,
-    updatedAt: serverTimestamp(),
-  });
-
-  return getAttendanceSession(sessionId);
+  return getAttendanceSessionFromServer(sessionId);
 }
 
 /**
- * Intentionally edit a 'completed' attendance session.
- * Every modified or newly added entry is committed atomically in the exact same
- * writeBatch as a parent session revision bump (+1) and updated summary counts
- * (4 + M <= 19 calls per batch).
+ * Intentionally edit a 'completed' attendance session using fresh server-verified data.
+ * - Rejects edits against 'in_progress' sessions.
+ * - Detects concurrent modifications via optimistic revision check against server state.
+ * - Rejects duplicate studentId inputs before counting or batching.
+ * - Commits <= 15 entries per atomic batch with parent revision + 1 (4 + M <= 19 calls).
+ * - Sets editInProgress: true on intermediate chunks of multi-batch edits and clears it
+ *   (along with deferred notes/className updates) on the final chunk so interrupted bulk
+ *   edits never silently appear as cleanly completed edits.
  */
 export async function editCompletedAttendance({
   teacherId,
   session,
-  existingEntries,
   nextEntries,
   className,
   notes = "",
+  confirmClearInterruptedEdit = false,
   onProgress,
 }) {
+  if (!session?.sessionId || session.submissionStatus !== SESSION_STATUS.COMPLETED) {
+    throw Object.assign(new Error("Only completed sessions can be edited"), {
+      code: "edutrack/session-in-progress",
+    });
+  }
+  assertUniqueStudentEntries(nextEntries);
+
   const sessionId = session.sessionId;
   const sessionRef = doc(db, "attendanceSessions", sessionId);
-  const cleanClassName = String(className || session.className || "").trim();
+
+  // Fetch authoritative server state instead of trusting caller/cache snapshots.
+  const [freshSession, freshEntries] = await Promise.all([
+    getAttendanceSessionFromServer(sessionId),
+    listSessionEntriesFromServer(teacherId, sessionId),
+  ]);
+
+  if (!freshSession) {
+    throw Object.assign(new Error("Session does not exist"), {
+      code: "edutrack/session-conflict",
+    });
+  }
+  if (freshSession.submissionStatus !== SESSION_STATUS.COMPLETED) {
+    throw Object.assign(new Error("Session is in progress"), {
+      code: "edutrack/session-in-progress",
+      session: freshSession,
+    });
+  }
+  if (Number(freshSession.revision) !== Number(session.revision)) {
+    throw Object.assign(new Error("Session was modified on another tab or device"), {
+      code: "edutrack/session-conflict",
+      session: freshSession,
+    });
+  }
+
+  const cleanClassName = String(className || freshSession.className || "").trim();
   const cleanNotes = String(notes ?? "").trim();
-  const prevNotes = String(session.notes ?? "").trim();
+  const prevNotes = String(freshSession.notes ?? "").trim();
 
   const plannedBatches = planAtomicEditBatches(
-    existingEntries,
+    freshEntries,
     nextEntries,
-    session.revision,
+    freshSession.revision,
     MAX_ENTRIES_PER_BATCH
   );
 
   if (plannedBatches.length === 0) {
-    if (cleanNotes === prevNotes && cleanClassName === session.className) {
+    const clearingInterrupted = Boolean(freshSession.editInProgress && confirmClearInterruptedEdit);
+    const metadataChanged = cleanNotes !== prevNotes || cleanClassName !== freshSession.className;
+
+    if (!metadataChanged && !clearingInterrupted) {
       throw Object.assign(new Error("No changes"), { code: "edutrack/no-changes" });
     }
-    await updateDoc(sessionRef, {
+
+    const updatePayload = {
       className: cleanClassName,
       notes: cleanNotes ? cleanNotes : deleteField(),
-      revision: (Number(session.revision) || 1) + 1,
+      editInProgress: deleteField(),
+      revision: (Number(freshSession.revision) || 1) + 1,
       updatedAt: serverTimestamp(),
-    });
-    return getAttendanceSession(sessionId);
+    };
+    await updateDoc(sessionRef, updatePayload);
+    return getAttendanceSessionFromServer(sessionId);
   }
 
   let updatedCount = 0;
@@ -371,14 +504,22 @@ export async function editCompletedAttendance({
     const plan = plannedBatches[i];
     const batch = writeBatch(db);
 
-    batch.update(sessionRef, {
-      className: cleanClassName,
+    const sessionUpdate = {
       ...plan.counts,
       submissionStatus: SESSION_STATUS.COMPLETED,
       revision: plan.revision,
-      notes: cleanNotes ? cleanNotes : deleteField(),
+      editInProgress: plan.isIntermediate ? true : deleteField(),
       updatedAt: serverTimestamp(),
-    });
+    };
+
+    // Apply session-level metadata only on the final batch so failed intermediate
+    // chunks never prematurely mutate className or notes.
+    if (plan.isFinal) {
+      sessionUpdate.className = cleanClassName;
+      sessionUpdate.notes = cleanNotes ? cleanNotes : deleteField();
+    }
+
+    batch.update(sessionRef, sessionUpdate);
 
     for (const change of plan.changes) {
       const entryRef = doc(db, "attendanceSessions", sessionId, "entries", change.entry.studentId);
@@ -387,9 +528,9 @@ export async function editCompletedAttendance({
           entryRef,
           buildEntryCreatePayload({
             teacherId,
-            classId: session.classId,
+            classId: freshSession.classId,
             sessionId,
-            dateKey: session.dateKey,
+            dateKey: freshSession.dateKey,
             entry: change.entry,
           })
         );
@@ -398,7 +539,20 @@ export async function editCompletedAttendance({
       }
     }
 
-    await batch.commit();
+    try {
+      await batch.commit();
+    } catch (err) {
+      if (updatedCount > 0) {
+        throw Object.assign(err, {
+          partialEditCommitted: true,
+          savedChanges: updatedCount,
+          totalChanges,
+          remainingChanges: totalChanges - updatedCount,
+        });
+      }
+      throw err;
+    }
+
     updatedCount += plan.changes.length;
     if (typeof onProgress === "function") {
       onProgress({
@@ -410,5 +564,5 @@ export async function editCompletedAttendance({
     }
   }
 
-  return getAttendanceSession(sessionId);
+  return getAttendanceSessionFromServer(sessionId);
 }
