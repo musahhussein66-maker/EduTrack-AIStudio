@@ -68,3 +68,12 @@ jobs:
 
       - name: 4. Firestore Emulator security rules tests
         run: firebase emulators:exec --only firestore --project demo-edutrack-rules-test "node --test tests/firestore.rules.test.mjs"
+
+      - name: Upload Firestore Emulator debug log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firestore-debug-log
+          path: firestore-debug.log
+          retention-days: 7
+          if-no-files-found: ignore

@@ -4,7 +4,10 @@
  * No DOM or Firebase dependencies so everything is fast to unit-test.
  */
 
-export const MAX_ENTRIES_PER_BATCH = 15;
+// Worst-case per-write rule accounting (no cross-write cache):
+// 2 calls (parent session create/update) + 4 calls/entry (user, student, before/after session).
+// With MAX_ENTRIES_PER_BATCH = 4: 2 + (4 * 4) = 18 <= 20 batch limit (and <= 4/10 per write).
+export const MAX_ENTRIES_PER_BATCH = 4;
 
 /** Time-of-day greeting for the teacher dashboard header. */
 export function getGreeting(date = new Date()) {
@@ -150,7 +153,7 @@ export function computeEntryCounts(entries = []) {
   };
 }
 
-/** Split an array into chunks of at most chunkSize items (default 15 to respect Firestore's 20-lookup limit). */
+/** Split an array into chunks of at most chunkSize items (default 4 to stay within Firestore's 20-call batch limit). */
 export function chunkArray(items = [], chunkSize = MAX_ENTRIES_PER_BATCH) {
   const list = Array.isArray(items) ? items : [];
   const size = Math.max(1, Number(chunkSize) || MAX_ENTRIES_PER_BATCH);
@@ -246,7 +249,7 @@ export function mergeEntriesWithExisting(existingEntries = [], nextEntries = [])
 }
 
 /**
- * Plan revision-coupled atomic chunks for Path B (> 15 new submissions) and
+ * Plan revision-coupled atomic chunks for Path B (> 4 new submissions) and
  * resumeInProgressAttendance(). Every chunk computes cumulative counts from the
  * COMPLETE union of previously saved entries plus entries committed through that
  * chunk, advancing revision by +1 and transitioning to 'completed' on the final chunk.
@@ -300,10 +303,11 @@ export function planInProgressChunks(
 
 /**
  * Plan atomic edit batches for an existing completed attendance session.
- * Each batch modifies at most `chunkSize` (default 15) student entries and computes
+ * Only updates to existing entries are allowed; adding new entries throws.
+ * Each batch modifies at most `chunkSize` (default 4) student entries and computes
  * coherent running summary counts and monotonic revision (+1 per batch) so every
  * intermediate commit leaves the parent session accurate and within Firestore's
- * 20-document-access batch limit (4 + M <= 19).
+ * 20-document-access batch limit (2 + 4*M <= 18 worst-case).
  * Intermediate chunks of multi-batch edits are marked `editInProgress: true`;
  * the final chunk clears `editInProgress`.
  */
@@ -314,6 +318,14 @@ export function planAtomicEditBatches(
   chunkSize = MAX_ENTRIES_PER_BATCH
 ) {
   const { initialMap, pendingOps } = mergeEntriesWithExisting(existingEntries, nextEntries);
+
+  const hasNewEntry = pendingOps.some((op) => op.op === "create");
+  if (hasNewEntry) {
+    throw Object.assign(
+      new Error("Cannot create new attendance entries in a completed session"),
+      { code: "permission-denied" }
+    );
+  }
 
   const diffChunks = chunkArray(pendingOps, chunkSize);
   const workingMap = new Map(initialMap);

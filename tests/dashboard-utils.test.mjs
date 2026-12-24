@@ -183,140 +183,168 @@ test("assertUniqueStudentEntries rejects duplicate or missing studentId values",
 });
 
 test("mergeEntriesWithExisting and planInProgressChunks compute cumulative union counts and reject zero-entry finalization", () => {
-  // Path B starting from 0 saved entries -> 25 students (15 + 10)
-  const roll25 = Array.from({ length: 25 }, (_, i) => ({
+  // Path B starting from 0 saved entries -> 10 students with default MAX_ENTRIES_PER_BATCH = 4 (4 + 4 + 2)
+  const roll10 = Array.from({ length: 10 }, (_, i) => ({
     studentId: `stu-${i + 1}`,
     studentName: `Student ${i + 1}`,
-    status: i < 20 ? "present" : i < 23 ? "late" : "absent",
+    status: i < 6 ? "present" : i < 8 ? "late" : "absent",
     note: "",
   }));
 
-  const pathB = planInProgressChunks([], roll25, 1, 15);
-  assert.equal(pathB.batches.length, 2);
-  assert.equal(pathB.totalUnionCount, 25);
+  const pathB = planInProgressChunks([], roll10, 1);
+  assert.equal(pathB.batches.length, 3);
+  assert.equal(pathB.totalUnionCount, 10);
 
-  // Chunk 1: rev 1 -> 2, in_progress, union count = 15 (NOT 25!)
+  // Chunk 1: rev 1 -> 2, in_progress, union count = 4 (first 4 present)
   assert.equal(pathB.batches[0].revision, 2);
+  assert.equal(pathB.batches[0].changes.length, 4);
   assert.equal(pathB.batches[0].submissionStatus, "in_progress");
   assert.equal(pathB.batches[0].isIntermediate, true);
   assert.equal(pathB.batches[0].isFinal, false);
   assert.deepEqual(pathB.batches[0].counts, {
-    presentCount: 15,
+    presentCount: 4,
     lateCount: 0,
     absentCount: 0,
-    totalStudents: 15,
+    totalStudents: 4,
   });
 
-  // Chunk 2 (final): rev 2 -> 3, completed, union count = 25 (15 + 10)
+  // Chunk 2: rev 2 -> 3, in_progress, union count = 8 (6 present + 2 late)
   assert.equal(pathB.batches[1].revision, 3);
-  assert.equal(pathB.batches[1].submissionStatus, "completed");
-  assert.equal(pathB.batches[1].isIntermediate, false);
-  assert.equal(pathB.batches[1].isFinal, true);
+  assert.equal(pathB.batches[1].changes.length, 4);
+  assert.equal(pathB.batches[1].submissionStatus, "in_progress");
+  assert.equal(pathB.batches[1].isIntermediate, true);
+  assert.equal(pathB.batches[1].isFinal, false);
   assert.deepEqual(pathB.batches[1].counts, {
-    presentCount: 20,
-    lateCount: 3,
-    absentCount: 2,
-    totalStudents: 25,
+    presentCount: 6,
+    lateCount: 2,
+    absentCount: 0,
+    totalStudents: 8,
   });
 
-  // Resume when 15 entries are already saved and caller omits stu-1 while editing stu-2 and adding stu-16..20
-  const saved15 = roll25.slice(0, 15);
+  // Chunk 3 (final): rev 3 -> 4, completed, union count = 10 (6 present + 2 late + 2 absent)
+  assert.equal(pathB.batches[2].revision, 4);
+  assert.equal(pathB.batches[2].changes.length, 2);
+  assert.equal(pathB.batches[2].submissionStatus, "completed");
+  assert.equal(pathB.batches[2].isIntermediate, false);
+  assert.equal(pathB.batches[2].isFinal, true);
+  assert.deepEqual(pathB.batches[2].counts, {
+    presentCount: 6,
+    lateCount: 2,
+    absentCount: 2,
+    totalStudents: 10,
+  });
+
+  // Resume when 4 entries are already saved and caller omits stu-1 while editing stu-2 and adding stu-5..9
+  const saved4 = roll10.slice(0, 4);
   const callerSubset = [
-    { ...roll25[1], status: "late" }, // stu-2 changed present -> late
-    ...roll25.slice(15, 20), // stu-16..20 new (present)
+    { ...roll10[1], status: "late" }, // stu-2 changed present -> late
+    ...roll10.slice(4, 9), // stu-5..9 new (2 present, 2 late, 1 absent)
   ];
-  const merged = mergeEntriesWithExisting(saved15, callerSubset);
-  // stu-1 (omitted from callerSubset) MUST still be preserved in the 20-student union!
-  assert.equal(merged.unionEntries.length, 20);
+  const merged = mergeEntriesWithExisting(saved4, callerSubset);
+  // stu-1 (omitted from callerSubset) MUST still be preserved in the 9-student union!
+  assert.equal(merged.unionEntries.length, 9);
   assert.equal(merged.pendingOps.length, 6); // 1 update + 5 creates
   assert.deepEqual(merged.finalCounts, {
-    presentCount: 19,
-    lateCount: 1,
-    absentCount: 0,
-    totalStudents: 20,
+    presentCount: 5,
+    lateCount: 3,
+    absentCount: 1,
+    totalStudents: 9,
   });
 
-  const resumed = planInProgressChunks(saved15, callerSubset, 2, 15);
-  assert.equal(resumed.batches.length, 1);
+  const resumed = planInProgressChunks(saved4, callerSubset, 2);
+  assert.equal(resumed.batches.length, 2); // 4 + 2 with MAX_ENTRIES_PER_BATCH = 4
   assert.equal(resumed.batches[0].revision, 3);
-  assert.equal(resumed.batches[0].submissionStatus, "completed");
-  assert.deepEqual(resumed.batches[0].counts, merged.finalCounts);
+  assert.equal(resumed.batches[0].submissionStatus, "in_progress");
+  assert.equal(resumed.batches[1].revision, 4);
+  assert.equal(resumed.batches[1].submissionStatus, "completed");
+  assert.deepEqual(resumed.batches[1].counts, merged.finalCounts);
 
   // Zero union entries MUST be rejected before finalization
   assert.throws(
-    () => planInProgressChunks([], [], 1, 15),
+    () => planInProgressChunks([], [], 1),
     (err) => err?.code === "edutrack/no-active-students"
   );
 });
 
-test("chunkArray and planAtomicEditBatches chunk >15 edits with coherent running counts, revisions, and editInProgress flags", () => {
-  assert.equal(MAX_ENTRIES_PER_BATCH, 15);
-  assert.equal(chunkArray(Array.from({ length: 50 }, (_, i) => i), 15).length, 4);
+test("chunkArray and planAtomicEditBatches chunk >4 edits with coherent running counts, revisions, and editInProgress flags", () => {
+  assert.equal(MAX_ENTRIES_PER_BATCH, 4);
+  assert.equal(chunkArray(Array.from({ length: 10 }, (_, i) => i)).length, 3);
+  assert.equal(chunkArray(Array.from({ length: 17 }, (_, i) => i)).length, 5);
 
-  const existing = Array.from({ length: 20 }, (_, i) => ({
+  const existing = Array.from({ length: 8 }, (_, i) => ({
     studentId: `stu-${i + 1}`,
     studentName: `Student ${i + 1}`,
     status: "present",
     note: "",
   }));
 
-  // Modify all 20 students (15 -> absent, 5 -> late) plus add 1 missing active student
+  // Modify 6 existing students (4 -> absent, 2 -> late => 4 + 2 with MAX_ENTRIES_PER_BATCH = 4)
   const next = existing.map((e, i) => ({
     ...e,
-    status: i < 15 ? "absent" : "late",
+    status: i < 4 ? "absent" : i < 6 ? "late" : "present",
   }));
-  next.push({ studentId: "stu-21", studentName: "Student 21", status: "present", note: "New" });
 
-  const batches = planAtomicEditBatches(existing, next, 2, 15);
+  const batches = planAtomicEditBatches(existing, next, 2);
   assert.equal(batches.length, 2);
 
-  // Batch 1 (intermediate): rev 3, editInProgress = true, 15 absent + 5 still present = 20 total
+  // Batch 1 (intermediate): rev 3, editInProgress = true, 4 absent + 4 still present = 8 total
   assert.equal(batches[0].revision, 3);
-  assert.equal(batches[0].changes.length, 15);
+  assert.equal(batches[0].changes.length, 4);
   assert.equal(batches[0].isIntermediate, true);
   assert.equal(batches[0].isFinal, false);
   assert.equal(batches[0].editInProgress, true);
   assert.deepEqual(batches[0].counts, {
-    presentCount: 5,
+    presentCount: 4,
     lateCount: 0,
-    absentCount: 15,
-    totalStudents: 20,
+    absentCount: 4,
+    totalStudents: 8,
   });
 
-  // Batch 2 (final): rev 4, editInProgress = false, 1 present + 5 late + 15 absent = 21 total
+  // Batch 2 (final): rev 4, editInProgress = false, 2 present + 2 late + 4 absent = 8 total
   assert.equal(batches[1].revision, 4);
-  assert.equal(batches[1].changes.length, 6);
-  assert.equal(batches[1].changes[5].op, "create");
+  assert.equal(batches[1].changes.length, 2);
+  assert.equal(batches[1].changes.every((c) => c.op === "update"), true);
   assert.equal(batches[1].isIntermediate, false);
   assert.equal(batches[1].isFinal, true);
   assert.equal(batches[1].editInProgress, false);
   assert.deepEqual(batches[1].counts, {
-    presentCount: 1,
-    lateCount: 5,
-    absentCount: 15,
-    totalStudents: 21,
+    presentCount: 2,
+    lateCount: 2,
+    absentCount: 4,
+    totalStudents: 8,
   });
 
-  // Single-batch edit never sets editInProgress = true
+  // Adding a brand-new student entry to a completed session MUST be rejected
+  assert.throws(
+    () =>
+      planAtomicEditBatches(
+        existing,
+        [...existing, { studentId: "stu-9", studentName: "Student 9", status: "present", note: "New" }],
+        2
+      ),
+    (err) => err?.code === "permission-denied"
+  );
+
+  // Single-batch edit (<= 4 changes) never sets editInProgress = true
   const singleEdit = planAtomicEditBatches(
     existing,
-    existing.map((e, i) => (i === 0 ? { ...e, status: "late" } : e)),
-    2,
-    15
+    existing.map((e, i) => (i < 4 ? { ...e, status: "late" } : e)),
+    2
   );
   assert.equal(singleEdit.length, 1);
+  assert.equal(singleEdit[0].changes.length, 4);
   assert.equal(singleEdit[0].isIntermediate, false);
   assert.equal(singleEdit[0].isFinal, true);
   assert.equal(singleEdit[0].editInProgress, false);
 
   // Duplicate studentId rejected before batching
   assert.throws(
-    () => planAtomicEditBatches(existing, [...existing, existing[0]], 2, 15),
+    () => planAtomicEditBatches(existing, [...existing, existing[0]], 2),
     (err) => err?.code === "edutrack/duplicate-student-entry"
   );
 
   // No-op edit returns 0 batches
-  assert.deepEqual(planAtomicEditBatches(existing, existing, 2, 15), []);
+  assert.deepEqual(planAtomicEditBatches(existing, existing, 2), []);
 });
 
 test("detectSessionCountMismatch flags drifted completed counts and ignores in_progress sessions", () => {

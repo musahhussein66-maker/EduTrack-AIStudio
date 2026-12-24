@@ -2,9 +2,9 @@
  * EduTrack — Teacher-owned daily attendance service (Stage 2B Remediated).
  *
  * Enforces deterministic daily session IDs ({classId}_{YYYY-MM-DD}),
- * atomic single-batch writes for <= 15 students (4 + N <= 19 calls),
+ * atomic single-batch writes for <= 4 students (2 + 4*N <= 18 worst-case calls),
  * zero-count initial 'in_progress' creation + revision-coupled atomic chunks
- * (<= 15 entries, 4 + K <= 19 calls) for > 15 students and resumes,
+ * (<= 4 entries, 2 + 4*K <= 18 worst-case calls) for > 4 students and resumes,
  * server-verified reads for resume/edit flows, duplicate studentId rejection,
  * and explicit 'editInProgress' tracking for interrupted multi-batch edits.
  */
@@ -148,9 +148,9 @@ export async function listRecentAttendanceSessions(
  * Submit a brand-new daily attendance session for a class.
  * - Rejects empty or duplicate studentId entries before counting or writing.
  * - Rejects duplicates if a session already exists on the server for {classId}_{dateKey}.
- * - <= 15 students: single atomic writeBatch creating completed session + all entries (4 + N <= 19 calls).
- * - > 15 students: transaction creates zero-count 'in_progress' session (revision: 1),
- *   then writes revision-coupled atomic chunks <= 15 (4 + K <= 19 calls/chunk) with cumulative
+ * - <= 4 students: single atomic writeBatch creating completed session + all entries (2 + 4*N <= 18 worst-case calls).
+ * - > 4 students: transaction creates zero-count 'in_progress' session (revision: 1),
+ *   then writes revision-coupled atomic chunks <= 4 (2 + 4*K <= 18 worst-case calls/chunk) with cumulative
  *   union counts, transitioning to 'completed' atomically on the final chunk.
  */
 export async function submitNewAttendance({
@@ -187,7 +187,7 @@ export async function submitNewAttendance({
     });
   }
 
-  // Path A: <= 15 students — single atomic batch (4 + N <= 19 calls).
+  // Path A: <= 4 students — single atomic batch (2 + 4*N <= 18 worst-case calls).
   if (entries.length <= MAX_ENTRIES_PER_BATCH) {
     const counts = computeEntryCounts(entries);
     if (counts.totalStudents < 1) {
@@ -224,8 +224,8 @@ export async function submitNewAttendance({
     return getAttendanceSessionFromServer(sessionId);
   }
 
-  // Path B: > 15 students — transaction creates zero-count 'in_progress' session (revision 1),
-  // followed by revision-coupled chunks (<= 15 entries) updating cumulative union counts atomically.
+  // Path B: > 4 students — transaction creates zero-count 'in_progress' session (revision 1),
+  // followed by revision-coupled chunks (<= 4 entries) updating cumulative union counts atomically.
   const { batches } = planInProgressChunks([], entries, 1, MAX_ENTRIES_PER_BATCH);
 
   await runTransaction(db, async (tx) => {
@@ -299,7 +299,7 @@ export async function submitNewAttendance({
 /**
  * Resume an interrupted 'in_progress' attendance submission using fresh server state.
  * Computes cumulative union counts across all previously saved entries plus pending
- * entries, writes revision-coupled chunks (<= 15 entries, 4 + K <= 19 calls), and
+ * entries, writes revision-coupled chunks (<= 4 entries, 2 + 4*K <= 18 worst-case calls), and
  * finalizes 'completed' atomically on the final chunk. Rejects finalizing with zero entries.
  */
 export async function resumeInProgressAttendance({
@@ -418,8 +418,8 @@ export async function resumeInProgressAttendance({
  * Intentionally edit a 'completed' attendance session using fresh server-verified data.
  * - Rejects edits against 'in_progress' sessions.
  * - Detects concurrent modifications via optimistic revision check against server state.
- * - Rejects duplicate studentId inputs before counting or batching.
- * - Commits <= 15 entries per atomic batch with parent revision + 1 (4 + M <= 19 calls).
+ * - Rejects duplicate studentId inputs and new entry creation before batching.
+ * - Commits <= 4 existing-entry updates per atomic batch with parent revision + 1 (2 + 4*M <= 18 worst-case calls).
  * - Sets editInProgress: true on intermediate chunks of multi-batch edits and clears it
  *   (along with deferred notes/className updates) on the final chunk so interrupted bulk
  *   edits never silently appear as cleanly completed edits.
@@ -522,21 +522,14 @@ export async function editCompletedAttendance({
     batch.update(sessionRef, sessionUpdate);
 
     for (const change of plan.changes) {
-      const entryRef = doc(db, "attendanceSessions", sessionId, "entries", change.entry.studentId);
-      if (change.op === "create") {
-        batch.set(
-          entryRef,
-          buildEntryCreatePayload({
-            teacherId,
-            classId: freshSession.classId,
-            sessionId,
-            dateKey: freshSession.dateKey,
-            entry: change.entry,
-          })
+      if (change.op !== "update") {
+        throw Object.assign(
+          new Error("Cannot create new attendance entries in a completed session"),
+          { code: "permission-denied" }
         );
-      } else {
-        batch.update(entryRef, buildEntryUpdatePayload(change.entry));
       }
+      const entryRef = doc(db, "attendanceSessions", sessionId, "entries", change.entry.studentId);
+      batch.update(entryRef, buildEntryUpdatePayload(change.entry));
     }
 
     try {

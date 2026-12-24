@@ -95,11 +95,16 @@ service cloud.firestore {
     }
 
     // Active teacher verification against the caller's Firestore profile document.
+    // Split so isSignedIn() short-circuits before evaluating request.auth.uid.
+    function isActiveTeacherProfile(uid) {
+      let profile = get(/databases/$(database)/documents/users/$(uid));
+      return profile != null
+        && profile.data.role == 'teacher'
+        && profile.data.status == 'active';
+    }
+
     function isActiveTeacher() {
-      return isSignedIn()
-        && exists(callerDocPath())
-        && get(callerDocPath()).data.role == 'teacher'
-        && get(callerDocPath()).data.status == 'active';
+      return isSignedIn() && isActiveTeacherProfile(request.auth.uid);
     }
 
     function classDocPath(classId) {
@@ -114,33 +119,49 @@ service cloud.firestore {
       return /databases/$(database)/documents/attendanceSessions/$(sessionId);
     }
 
+    function isClassOwnedByCaller(classId) {
+      let cls = get(classDocPath(classId));
+      return cls != null && cls.data.teacherId == request.auth.uid;
+    }
+
     function isOwnedClass(classId) {
-      return isValidEntityId(classId)
-        && exists(classDocPath(classId))
-        && get(classDocPath(classId)).data.teacherId == request.auth.uid;
+      return isValidEntityId(classId) && isClassOwnedByCaller(classId);
+    }
+
+    function isClassOwnedActiveByCaller(classId) {
+      let cls = get(classDocPath(classId));
+      return cls != null
+        && cls.data.teacherId == request.auth.uid
+        && cls.data.isArchived == false;
     }
 
     function isOwnedActiveClass(classId) {
-      return isOwnedClass(classId)
-        && get(classDocPath(classId)).data.isArchived == false;
+      return isValidEntityId(classId) && isClassOwnedActiveByCaller(classId);
+    }
+
+    function isStudentOwnedByCaller(classId, studentId, requireActive) {
+      let stu = get(studentDocPath(classId, studentId));
+      return stu != null
+        && stu.data.teacherId == request.auth.uid
+        && stu.data.classId == classId
+        && (!requireActive || stu.data.status == 'active');
     }
 
     function isOwnedStudent(classId, studentId) {
       return isValidEntityId(classId)
         && isValidEntityId(studentId)
-        && exists(studentDocPath(classId, studentId))
-        && get(studentDocPath(classId, studentId)).data.teacherId == request.auth.uid
-        && get(studentDocPath(classId, studentId)).data.classId == classId;
+        && isStudentOwnedByCaller(classId, studentId, false);
     }
 
     function isOwnedActiveStudent(classId, studentId) {
-      return isOwnedStudent(classId, studentId)
-        && get(studentDocPath(classId, studentId)).data.status == 'active';
+      return isValidEntityId(classId)
+        && isValidEntityId(studentId)
+        && isStudentOwnedByCaller(classId, studentId, true);
     }
 
     function isOwnedSession(sessionId) {
-      return exists(sessionDocPath(sessionId))
-        && get(sessionDocPath(sessionId)).data.teacherId == request.auth.uid;
+      let sess = get(sessionDocPath(sessionId));
+      return sess != null && sess.data.teacherId == request.auth.uid;
     }
 
     // Verifies a deterministic '{classId}_{YYYY-MM-DD}' session path belongs to an
@@ -152,38 +173,32 @@ service cloud.firestore {
         && isOwnedClass(sessionId.split('_')[0]);
     }
 
-    // True only when an existing 'in_progress' session is atomically updated in the
-    // exact same batch (revision bumped by +1 and updatedAt == request.time), staying
-    // 'in_progress' for intermediate chunks or finalizing to 'completed' on the final chunk.
-    function isInProgressSessionUpdatedInBatch(sessionId) {
-      return exists(sessionDocPath(sessionId))
-        && get(sessionDocPath(sessionId)).data.teacherId == request.auth.uid
-        && get(sessionDocPath(sessionId)).data.submissionStatus == 'in_progress'
-        && existsAfter(sessionDocPath(sessionId))
-        && getAfter(sessionDocPath(sessionId)).data.teacherId == request.auth.uid
-        && getAfter(sessionDocPath(sessionId)).data.submissionStatus in ['in_progress', 'completed']
-        && getAfter(sessionDocPath(sessionId)).data.revision == get(sessionDocPath(sessionId)).data.revision + 1
-        && getAfter(sessionDocPath(sessionId)).data.updatedAt == request.time;
-    }
-
-    // True only when an existing 'completed' session is atomically edited in the
-    // exact same batch (revision bumped by +1 and updatedAt == request.time).
-    function isCompletedSessionEditedInBatch(sessionId) {
-      return exists(sessionDocPath(sessionId))
-        && get(sessionDocPath(sessionId)).data.teacherId == request.auth.uid
-        && get(sessionDocPath(sessionId)).data.submissionStatus == 'completed'
-        && existsAfter(sessionDocPath(sessionId))
-        && getAfter(sessionDocPath(sessionId)).data.teacherId == request.auth.uid
-        && getAfter(sessionDocPath(sessionId)).data.submissionStatus == 'completed'
-        && getAfter(sessionDocPath(sessionId)).data.revision == get(sessionDocPath(sessionId)).data.revision + 1
-        && getAfter(sessionDocPath(sessionId)).data.updatedAt == request.time;
-    }
-
-    function matchesPostBatchSession(sessionId, classId, dateKey) {
-      return existsAfter(sessionDocPath(sessionId))
-        && getAfter(sessionDocPath(sessionId)).data.teacherId == request.auth.uid
-        && getAfter(sessionDocPath(sessionId)).data.classId == classId
-        && getAfter(sessionDocPath(sessionId)).data.dateKey == dateKey;
+    // Single-pass session lifecycle check for entry create/update writes.
+    // Reads before- and after-state once each using let bindings (no exists()/existsAfter()
+    // duplicates). Both return null when absent in rules_version = '2'.
+    function isValidSessionForEntry(sessionId, classId, dateKey, allowCreate) {
+      let beforeSess = get(sessionDocPath(sessionId));
+      let afterSess = getAfter(sessionDocPath(sessionId));
+      return afterSess != null
+        && afterSess.data.teacherId == request.auth.uid
+        && afterSess.data.classId == classId
+        && afterSess.data.dateKey == dateKey
+        && (
+          (allowCreate && beforeSess == null)
+          || (
+            beforeSess != null
+            && beforeSess.data.teacherId == request.auth.uid
+            && afterSess.data.revision == beforeSess.data.revision + 1
+            && afterSess.data.updatedAt == request.time
+            && (
+              (beforeSess.data.submissionStatus == 'in_progress'
+                && afterSess.data.submissionStatus in ['in_progress', 'completed'])
+              || (!allowCreate
+                && beforeSess.data.submissionStatus == 'completed'
+                && afterSess.data.submissionStatus == 'completed')
+            )
+          )
+        );
     }
 
     function isValidEmail(val) {
@@ -492,20 +507,15 @@ service cloud.firestore {
           && isOwnedSession(sessionId);
 
         // Allowed ONLY when:
-        //  (a) Parent session is created in this same batch (<= 15 students), OR
-        //  (b) Parent 'in_progress' session is atomically updated (revision + 1) in this batch, OR
-        //  (c) Parent 'completed' session is atomically updated (revision + 1) in this batch.
+        //  (a) Parent session is created in this same batch (<= 4 entries), OR
+        //  (b) Parent 'in_progress' session is atomically updated (revision + 1) in this batch.
+        // Creating new entries in an existing 'completed' session is blocked.
         allow create: if isActiveTeacher()
           && isValidAttendanceEntry(incoming(), sessionId, studentId)
           && incoming().teacherId == request.auth.uid
           && incoming().markedAt == request.time
-          && matchesPostBatchSession(sessionId, incoming().classId, incoming().dateKey)
           && isOwnedActiveStudent(incoming().classId, studentId)
-          && (
-            !exists(sessionDocPath(sessionId))
-            || isInProgressSessionUpdatedInBatch(sessionId)
-            || isCompletedSessionEditedInBatch(sessionId)
-          );
+          && isValidSessionForEntry(sessionId, incoming().classId, incoming().dateKey, true);
 
         // Allowed ONLY when:
         //  (a) Parent 'in_progress' session is atomically updated (revision + 1) in this batch, OR
@@ -522,12 +532,8 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'studentName', 'status', 'note', 'markedAt'
           ])
-          && matchesPostBatchSession(sessionId, existing().classId, existing().dateKey)
           && isOwnedStudent(existing().classId, studentId)
-          && (
-            isInProgressSessionUpdatedInBatch(sessionId)
-            || isCompletedSessionEditedInBatch(sessionId)
-          );
+          && isValidSessionForEntry(sessionId, existing().classId, existing().dateKey, false);
 
         allow delete: if false;
       }

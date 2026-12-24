@@ -3,8 +3,8 @@
  *
  * Enforces teacher-only authentication via session.js, manages responsive
  * navigation across Dashboard, Classes, Attendance, History, and Profile,
- * wires teacher-owned classes/rosters and daily attendance (atomic <=15,
- * resumable in_progress -> completed >15, and revision-coupled edits), and
+ * wires teacher-owned classes/rosters and daily attendance (atomic <=4,
+ * resumable in_progress -> completed >4, and revision-coupled edits), and
  * keeps 'in_progress' and 'completed' sessions visibly distinct everywhere.
  */
 import { ROLES, updateOwnProfile, logoutUser } from "../services/auth-service.js";
@@ -1486,7 +1486,7 @@ function bindAttendanceAndHistory() {
         const errorText = err?.partialEditCommitted
           ? `Saved ${err.savedChanges} of ${err.totalChanges} changes before an error occurred. The remaining ${err.remainingChanges} changes were NOT saved. Reloaded the current saved server state—review entries below before continuing.`
           : attendanceErrorMessage(err);
-        // Refresh session state from server after conflict, partial edit, or interrupted >15 submission
+        // Refresh session state from server after conflict, partial edit, or interrupted >4 submission
         await refreshAttendanceSessions().catch(() => {});
         await loadAttendanceWorkspace(classId, dateKey).catch(() => {});
         showTypedAlert(attendanceAlert, errorText, "error");

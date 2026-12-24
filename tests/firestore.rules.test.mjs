@@ -606,20 +606,20 @@ test("13. Date validation rejects impossible calendar dates, bad leap years, and
   }
 });
 
-test("14. Initial atomic batch <= 15 students succeeds (19 calls), while 17+ single batch fails 20-call limit", async () => {
+test("14. Initial atomic batch <= 4 students succeeds (18 worst-case calls), while oversized 17-student single batch fails", async () => {
   const t1Db = testEnv.authenticatedContext(TEACHER_1.uid, { email: TEACHER_1.email }).firestore();
 
-  // 15 students in 1 atomic batch -> 4 + 15 = 19 calls <= 20 -> SUCCEEDS
-  const sid15 = `${CLASS_1_ID}_2026-05-10`;
-  const batch15 = writeBatch(t1Db);
-  batch15.set(doc(t1Db, "attendanceSessions", sid15), {
-    sessionId: sid15,
+  // 4 students in 1 atomic batch -> 2 + (4 * 4) = 18 worst-case calls <= 20 (8 with batch-wide cache) -> SUCCEEDS
+  const sid4 = `${CLASS_1_ID}_2026-05-10`;
+  const batch4 = writeBatch(t1Db);
+  batch4.set(doc(t1Db, "attendanceSessions", sid4), {
+    sessionId: sid4,
     teacherId: TEACHER_1.uid,
     classId: CLASS_1_ID,
     className: "JSS 2A",
     dateKey: "2026-05-10",
-    totalStudents: 15,
-    presentCount: 15,
+    totalStudents: 4,
+    presentCount: 4,
     lateCount: 0,
     absentCount: 0,
     submissionStatus: "completed",
@@ -627,10 +627,10 @@ test("14. Initial atomic batch <= 15 students succeeds (19 calls), while 17+ sin
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
-  for (const stuId of makeStudentIds(15)) {
-    batch15.set(doc(t1Db, "attendanceSessions", sid15, "entries", stuId), {
+  for (const stuId of makeStudentIds(4)) {
+    batch4.set(doc(t1Db, "attendanceSessions", sid4, "entries", stuId), {
       studentId: stuId,
-      sessionId: sid15,
+      sessionId: sid4,
       classId: CLASS_1_ID,
       teacherId: TEACHER_1.uid,
       dateKey: "2026-05-10",
@@ -639,9 +639,9 @@ test("14. Initial atomic batch <= 15 students succeeds (19 calls), while 17+ sin
       markedAt: serverTimestamp(),
     });
   }
-  await assertSucceeds(batch15.commit());
+  await assertSucceeds(batch4.commit());
 
-  // 17 students in 1 atomic batch -> 4 + 17 = 21 calls > 20 -> FAILS
+  // 17 students in 1 atomic batch -> exceeds 20-call limit under every caching model (21+ with cache, 70 without) -> FAILS
   const sid17 = `${CLASS_1_ID}_2026-05-11`;
   const batch17 = writeBatch(t1Db);
   batch17.set(doc(t1Db, "attendanceSessions", sid17), {
@@ -804,7 +804,7 @@ test("16. Zero-count initial in_progress, revision-coupled chunk writes, zero-en
     })
   );
 
-  // Oversized 17-entry revision-coupled in_progress chunk (4 + 17 = 21 > 20) -> FAILS
+  // Oversized 17-entry revision-coupled in_progress chunk (21+ with cache, 70 without) -> FAILS
   const tooBigInProg = writeBatch(t1Db);
   tooBigInProg.update(doc(t1Db, "attendanceSessions", sid), {
     totalStudents: 17,
@@ -829,18 +829,18 @@ test("16. Zero-count initial in_progress, revision-coupled chunk writes, zero-en
   }
   await assertFails(tooBigInProg.commit());
 
-  // Step 2: Revision-coupled Chunk 1 (15 entries + rev 1 -> 2, totalStudents: 15 -> 4 + 15 = 19 calls) -> SUCCEEDS
+  // Step 2: Revision-coupled Chunk 1 (4 entries + rev 1 -> 2, totalStudents: 4 -> 2 + 4*4 = 18 worst-case calls) -> SUCCEEDS
   const chunk1 = writeBatch(t1Db);
   chunk1.update(doc(t1Db, "attendanceSessions", sid), {
-    totalStudents: 15,
-    presentCount: 15,
+    totalStudents: 4,
+    presentCount: 4,
     lateCount: 0,
     absentCount: 0,
     submissionStatus: "in_progress",
     revision: 2,
     updatedAt: serverTimestamp(),
   });
-  for (const stuId of all20.slice(0, 15)) {
+  for (const stuId of all20.slice(0, 4)) {
     chunk1.set(doc(t1Db, "attendanceSessions", sid, "entries", stuId), {
       studentId: stuId,
       sessionId: sid,
@@ -862,22 +862,47 @@ test("16. Zero-count initial in_progress, revision-coupled chunk writes, zero-en
     })
   );
 
-  // Step 3: Simulated concurrent finalization — two competing batches both target revision 2 -> 3
+  // Step 3: Revision-coupled Chunk 2 (4 entries + rev 2 -> 3, totalStudents: 8 -> 18 worst-case calls) -> SUCCEEDS
+  const chunk2 = writeBatch(t1Db);
+  chunk2.update(doc(t1Db, "attendanceSessions", sid), {
+    totalStudents: 8,
+    presentCount: 8,
+    lateCount: 0,
+    absentCount: 0,
+    submissionStatus: "in_progress",
+    revision: 3,
+    updatedAt: serverTimestamp(),
+  });
+  for (const stuId of all20.slice(4, 8)) {
+    chunk2.set(doc(t1Db, "attendanceSessions", sid, "entries", stuId), {
+      studentId: stuId,
+      sessionId: sid,
+      classId: CLASS_1_ID,
+      teacherId: TEACHER_1.uid,
+      dateKey: "2026-05-13",
+      studentName: `Student ${stuId}`,
+      status: "present",
+      markedAt: serverTimestamp(),
+    });
+  }
+  await assertSucceeds(chunk2.commit());
+
+  // Step 4: Simulated concurrent finalization — two competing batches both target revision 3 -> 4 (3 entry ops <= 4)
   const winningFinal = writeBatch(t1Db);
   winningFinal.update(doc(t1Db, "attendanceSessions", sid), {
-    totalStudents: 20,
-    presentCount: 19,
+    totalStudents: 10,
+    presentCount: 9,
     lateCount: 1,
     absentCount: 0,
     submissionStatus: "completed",
-    revision: 3,
+    revision: 4,
     updatedAt: serverTimestamp(),
   });
   winningFinal.update(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
     status: "late",
     markedAt: serverTimestamp(),
   });
-  for (const stuId of all20.slice(15)) {
+  for (const stuId of all20.slice(8, 10)) {
     winningFinal.set(doc(t1Db, "attendanceSessions", sid, "entries", stuId), {
       studentId: stuId,
       sessionId: sid,
@@ -892,12 +917,12 @@ test("16. Zero-count initial in_progress, revision-coupled chunk writes, zero-en
 
   const losingConcurrent = writeBatch(t1Db);
   losingConcurrent.update(doc(t1Db, "attendanceSessions", sid), {
-    totalStudents: 20,
-    presentCount: 20,
+    totalStudents: 10,
+    presentCount: 10,
     lateCount: 0,
     absentCount: 0,
     submissionStatus: "completed",
-    revision: 3,
+    revision: 4,
     updatedAt: serverTimestamp(),
   });
   losingConcurrent.update(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
@@ -1043,11 +1068,62 @@ test("17. Completed sessions block duplicates, downgrades, standalone writes, st
   });
   await assertFails(inactiveAddBatch.commit());
 
-  // 6. Valid ATOMIC EDIT batch: update stu01 -> late AND add active stu03 + bump revision 1 -> 2 -> SUCCEEDS
-  const editBatch = writeBatch(t1Db);
-  editBatch.update(doc(t1Db, "attendanceSessions", sid), {
+  // 6a. Creating missing active student stu03 in a completed session MUST FAIL even with revision + 1
+  const addActiveToCompletedBatch = writeBatch(t1Db);
+  addActiveToCompletedBatch.update(doc(t1Db, "attendanceSessions", sid), {
+    totalStudents: 3,
+    presentCount: 3,
+    lateCount: 0,
+    absentCount: 0,
+    submissionStatus: "completed",
+    revision: 2,
+    updatedAt: serverTimestamp(),
+  });
+  addActiveToCompletedBatch.set(doc(t1Db, "attendanceSessions", sid, "entries", "stu03"), {
+    studentId: "stu03",
+    sessionId: sid,
+    classId: CLASS_1_ID,
+    teacherId: TEACHER_1.uid,
+    dateKey: TODAY_KEY,
+    studentName: "Student stu03",
+    status: "present",
+    markedAt: serverTimestamp(),
+  });
+  await assertFails(addActiveToCompletedBatch.commit());
+
+  // Mixed update (stu01) + create (stu03) on completed session MUST also fail atomically
+  const mixedCompletedBatch = writeBatch(t1Db);
+  mixedCompletedBatch.update(doc(t1Db, "attendanceSessions", sid), {
     totalStudents: 3,
     presentCount: 2,
+    lateCount: 1,
+    absentCount: 0,
+    submissionStatus: "completed",
+    revision: 2,
+    updatedAt: serverTimestamp(),
+  });
+  mixedCompletedBatch.update(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
+    status: "late",
+    note: "Arrived 10m late",
+    markedAt: serverTimestamp(),
+  });
+  mixedCompletedBatch.set(doc(t1Db, "attendanceSessions", sid, "entries", "stu03"), {
+    studentId: "stu03",
+    sessionId: sid,
+    classId: CLASS_1_ID,
+    teacherId: TEACHER_1.uid,
+    dateKey: TODAY_KEY,
+    studentName: "Student stu03",
+    status: "present",
+    markedAt: serverTimestamp(),
+  });
+  await assertFails(mixedCompletedBatch.commit());
+
+  // 6b. Valid ATOMIC EDIT batch: update existing stu01 -> late + bump revision 1 -> 2 -> SUCCEEDS
+  const editBatch = writeBatch(t1Db);
+  editBatch.update(doc(t1Db, "attendanceSessions", sid), {
+    totalStudents: 2,
+    presentCount: 1,
     lateCount: 1,
     absentCount: 0,
     submissionStatus: "completed",
@@ -1057,16 +1133,6 @@ test("17. Completed sessions block duplicates, downgrades, standalone writes, st
   editBatch.update(doc(t1Db, "attendanceSessions", sid, "entries", "stu01"), {
     status: "late",
     note: "Arrived 10m late",
-    markedAt: serverTimestamp(),
-  });
-  editBatch.set(doc(t1Db, "attendanceSessions", sid, "entries", "stu03"), {
-    studentId: "stu03",
-    sessionId: sid,
-    classId: CLASS_1_ID,
-    teacherId: TEACHER_1.uid,
-    dateKey: TODAY_KEY,
-    studentName: "Student stu03",
-    status: "present",
     markedAt: serverTimestamp(),
   });
   await assertSucceeds(editBatch.commit());
@@ -1080,8 +1146,8 @@ test("17. Completed sessions block duplicates, downgrades, standalone writes, st
   );
   const deactivatedUpdateBatch = writeBatch(t1Db);
   deactivatedUpdateBatch.update(doc(t1Db, "attendanceSessions", sid), {
-    totalStudents: 3,
-    presentCount: 1,
+    totalStudents: 2,
+    presentCount: 0,
     lateCount: 1,
     absentCount: 1,
     revision: 3,
@@ -1214,7 +1280,7 @@ test("18. Bulk atomic edit of 20 completed entries tracks editInProgress cleanly
     })
   );
 
-  // Attempting all 20 edits in 1 batch -> 4 + 20 = 24 calls > 20 -> FAILS
+  // Attempting all 20 edits in 1 batch -> exceeds 20-call limit under every caching model -> FAILS
   const tooBigBatch = writeBatch(t1Db);
   tooBigBatch.update(doc(t1Db, "attendanceSessions", sid), {
     presentCount: 0,
@@ -1231,17 +1297,17 @@ test("18. Bulk atomic edit of 20 completed entries tracks editInProgress cleanly
   }
   await assertFails(tooBigBatch.commit());
 
-  // Chunked Edit Batch 1 (15 entries + revision 3 + editInProgress: true -> 4 + 15 = 19 calls <= 20) -> SUCCEEDS
+  // Chunked Edit Batch 1 (4 entries + revision 3 + editInProgress: true -> 2 + 4*4 = 18 worst-case calls <= 20) -> SUCCEEDS
   const editChunk1 = writeBatch(t1Db);
   editChunk1.update(doc(t1Db, "attendanceSessions", sid), {
-    presentCount: 5,
-    lateCount: 15,
+    presentCount: 16,
+    lateCount: 4,
     absentCount: 0,
     editInProgress: true,
     revision: 3,
     updatedAt: serverTimestamp(),
   });
-  for (const stuId of all20.slice(0, 15)) {
+  for (const stuId of all20.slice(0, 4)) {
     editChunk1.update(doc(t1Db, "attendanceSessions", sid, "entries", stuId), {
       status: "late",
       markedAt: serverTimestamp(),
@@ -1249,17 +1315,17 @@ test("18. Bulk atomic edit of 20 completed entries tracks editInProgress cleanly
   }
   await assertSucceeds(editChunk1.commit());
 
-  // Chunked Edit Batch 2 (5 entries + revision 4 + editInProgress: deleteField() -> 4 + 5 = 9 calls <= 20) -> SUCCEEDS
+  // Chunked Edit Batch 2 (2 entries + revision 4 + editInProgress: deleteField() -> 2 + 2*4 = 10 worst-case calls <= 20) -> SUCCEEDS
   const editChunk2 = writeBatch(t1Db);
   editChunk2.update(doc(t1Db, "attendanceSessions", sid), {
-    presentCount: 0,
-    lateCount: 20,
+    presentCount: 14,
+    lateCount: 6,
     absentCount: 0,
     editInProgress: deleteField(),
     revision: 4,
     updatedAt: serverTimestamp(),
   });
-  for (const stuId of all20.slice(15)) {
+  for (const stuId of all20.slice(4, 6)) {
     editChunk2.update(doc(t1Db, "attendanceSessions", sid, "entries", stuId), {
       status: "late",
       markedAt: serverTimestamp(),
