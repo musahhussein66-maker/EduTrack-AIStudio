@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teacher Registration - EduTrack</title>
+<link rel="icon" href="../assets/favicon.svg">
+<link rel="stylesheet" href="../css/base.css">
+<link rel="stylesheet" href="../css/components.css">
+<link rel="stylesheet" href="../css/pages.css">
+</head>
+<body>
+<main class="stub">
+<div class="stub_card">
+<a href="../index.html">EduTrack</a>
+<h1>Create your teacher account</h1>
+<p>Register to start managing your attendance.</p>
+
+<form id="register-form">
+<label for="fullName">Full name</label>
+<input id="fullName" name="fullName" type="text" required autocomplete="name">
+
+<label for="email">Email address</label>
+<input id="email" name="email" type="email" required autocomplete="email">
+
+<label for="phone">Phone number</label>
+<input id="phone" name="phone" type="tel" autocomplete="tel">
+
+<label for="subject">Subject taught</label>
+<input id="subject" name="subject" type="text">
+
+<label for="password">Password</label>
+<input id="password" name="password" type="password" required minlength="6" autocomplete="new-password">
+
+<button type="submit">Create account</button>
+<p id="register-message" role="status"></p>
+</form>
+
+<p>Already registered? <a href="login.html">Log in</a></p>
+</div>
+</main>
+<script type="module" src="../js/pages/register.js"></script>
+</body>
+</html>
