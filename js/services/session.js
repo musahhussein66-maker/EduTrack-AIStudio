@@ -70,7 +70,9 @@ export async function requireRole(role) {
     return location.replace("login.html"), new Promise(() => {});
   }
   if (profile.role !== role) {
-    return location.replace(homeForRole(profile.role)), new Promise(() => {});
+    const nav = await redirectToHome(profile);
+    if (!nav.redirected) location.replace("login.html");
+    return new Promise(() => {});
   }
   return profile;
 }

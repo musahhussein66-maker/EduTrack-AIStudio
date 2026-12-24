@@ -17,7 +17,7 @@ export function showFieldErrors(form, errors) {
   let first = null;
   for (const [name, message] of Object.entries(errors)) {
     const input = form.elements[name];
-    const out = form.querySelector(`#${name}-error`);
+    const out = form.querySelector(`[data-error-for="${name}"]`) || form.querySelector(`#${name}-error`);
     if (out) out.textContent = message;
     if (input) { input.setAttribute("aria-invalid", "true"); first = first || input; }
   }
@@ -46,7 +46,7 @@ export function readForm(form, names, untrimmed = []) {
 export function clearFieldError(form, name) {
   if (!name) return;
   const input = form.elements[name];
-  const out = form.querySelector(`#${name}-error`);
+  const out = form.querySelector(`[data-error-for="${name}"]`) || form.querySelector(`#${name}-error`);
   if (out) out.textContent = "";
   if (input && input.hasAttribute?.("aria-invalid")) {
     input.removeAttribute("aria-invalid");

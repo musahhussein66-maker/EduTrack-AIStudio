@@ -15,7 +15,7 @@ import {
   auth, db,
   createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut,
   sendPasswordResetEmail, onAuthStateChanged, updateProfile,
-  doc, getDoc, setDoc, serverTimestamp,
+  doc, getDoc, setDoc, updateDoc, deleteField, serverTimestamp,
 } from "../firebase.js";
 
 export const ROLES = Object.freeze({ TEACHER: "teacher", ADMIN: "admin" });
@@ -85,6 +85,31 @@ export async function loginUser(email, password) {
     throw Object.assign(new Error("Inactive"), { code: "edutrack/inactive" });
   }
   return profile;
+}
+
+/**
+ * Update the signed-in user's own editable profile fields (fullName, phone, subject).
+ * Never modifies uid, email, role, status, or createdAt (enforced by firestore.rules).
+ * Empty optional fields are removed with deleteField() rather than stored as "".
+ */
+export async function updateOwnProfile(uid, { fullName, phone, subject }) {
+  const cleanFullName = String(fullName ?? "").trim();
+  const cleanPhone = String(phone ?? "").trim();
+  const cleanSubject = String(subject ?? "").trim();
+
+  const updates = {
+    fullName: cleanFullName,
+    phone: cleanPhone ? cleanPhone : deleteField(),
+    subject: cleanSubject ? cleanSubject : deleteField(),
+  };
+
+  await updateDoc(doc(db, "users", uid), updates);
+
+  if (auth.currentUser && auth.currentUser.uid === uid) {
+    await updateProfile(auth.currentUser, { displayName: cleanFullName }).catch(() => {});
+  }
+
+  return getProfile(uid);
 }
 
 export const logoutUser = () => signOut(auth);

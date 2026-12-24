@@ -4,8 +4,6 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // Default deny: block all access to any collection not explicitly matched below.
-    // Future collections (e.g., attendance, school settings, reports) remain locked
-    // until their dedicated Stage 2+ rules are added.
     match /{document=**} {
       allow read, write: if false;
     }
@@ -26,6 +24,49 @@ service cloud.firestore {
         && uid.matches('^[^/]+$')
         && uid != '.'
         && uid != '..';
+    }
+
+    // Firestore document IDs for classes and students (forbids '/' and '_' so
+    // deterministic '{classId}_{dateKey}' session IDs are unambiguous).
+    function isValidEntityId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 64
+        && id.matches('^[A-Za-z0-9\\-]+$');
+    }
+
+    function isLeapYear(year) {
+      return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    }
+
+    function daysInMonth(year, month) {
+      return month == 2
+        ? (isLeapYear(year) ? 29 : 28)
+        : (month in [4, 6, 9, 11] ? 30 : 31);
+    }
+
+    function isValidCalendarDate(year, month, day) {
+      return year >= 2020
+        && year <= 2100
+        && month >= 1
+        && month <= 12
+        && day >= 1
+        && day <= daysInMonth(year, month)
+        && timestamp.date(year, month, day) <= request.time + duration.value(1, 'd');
+    }
+
+    function isValidDateKey(val) {
+      return val is string
+        && val.size() == 10
+        && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && isValidCalendarDate(int(val[0:4]), int(val[5:7]), int(val[8:10]));
+    }
+
+    function isValidPhone(val) {
+      return val is string
+        && val.size() >= 7
+        && val.size() <= 21
+        && val.matches('^\\+?[0-9\\s()\\-]{7,20}$');
     }
 
     function isOwner(uid) {
@@ -53,6 +94,92 @@ service cloud.firestore {
         && get(callerDocPath()).data.status == 'active';
     }
 
+    // Active teacher verification against the caller's Firestore profile document.
+    function isActiveTeacher() {
+      return isSignedIn()
+        && exists(callerDocPath())
+        && get(callerDocPath()).data.role == 'teacher'
+        && get(callerDocPath()).data.status == 'active';
+    }
+
+    function classDocPath(classId) {
+      return /databases/$(database)/documents/classes/$(classId);
+    }
+
+    function studentDocPath(classId, studentId) {
+      return /databases/$(database)/documents/classes/$(classId)/students/$(studentId);
+    }
+
+    function sessionDocPath(sessionId) {
+      return /databases/$(database)/documents/attendanceSessions/$(sessionId);
+    }
+
+    function isOwnedClass(classId) {
+      return isValidEntityId(classId)
+        && exists(classDocPath(classId))
+        && get(classDocPath(classId)).data.teacherId == request.auth.uid;
+    }
+
+    function isOwnedActiveClass(classId) {
+      return isOwnedClass(classId)
+        && get(classDocPath(classId)).data.isArchived == false;
+    }
+
+    function isOwnedStudent(classId, studentId) {
+      return isValidEntityId(classId)
+        && isValidEntityId(studentId)
+        && exists(studentDocPath(classId, studentId))
+        && get(studentDocPath(classId, studentId)).data.teacherId == request.auth.uid
+        && get(studentDocPath(classId, studentId)).data.classId == classId;
+    }
+
+    function isOwnedActiveStudent(classId, studentId) {
+      return isOwnedStudent(classId, studentId)
+        && get(studentDocPath(classId, studentId)).data.status == 'active';
+    }
+
+    function isOwnedSession(sessionId) {
+      return exists(sessionDocPath(sessionId))
+        && get(sessionDocPath(sessionId)).data.teacherId == request.auth.uid;
+    }
+
+    // True when creating a brand-new session in this same batch (!exists)
+    // OR writing/resuming chunks while the session is still 'in_progress'.
+    function isSessionCreatedOrInProgress(sessionId) {
+      return !exists(sessionDocPath(sessionId))
+        || (
+          get(sessionDocPath(sessionId)).data.teacherId == request.auth.uid
+          && get(sessionDocPath(sessionId)).data.submissionStatus == 'in_progress'
+        );
+    }
+
+    // True only when an existing session is still 'in_progress'.
+    function isSessionInProgress(sessionId) {
+      return exists(sessionDocPath(sessionId))
+        && get(sessionDocPath(sessionId)).data.teacherId == request.auth.uid
+        && get(sessionDocPath(sessionId)).data.submissionStatus == 'in_progress';
+    }
+
+    // True only when an existing 'completed' session is atomically edited in the
+    // exact same batch (revision bumped by +1 and updatedAt == request.time).
+    function isCompletedSessionEditedInBatch(sessionId) {
+      return exists(sessionDocPath(sessionId))
+        && get(sessionDocPath(sessionId)).data.teacherId == request.auth.uid
+        && get(sessionDocPath(sessionId)).data.submissionStatus == 'completed'
+        && existsAfter(sessionDocPath(sessionId))
+        && getAfter(sessionDocPath(sessionId)).data.teacherId == request.auth.uid
+        && getAfter(sessionDocPath(sessionId)).data.submissionStatus == 'completed'
+        && getAfter(sessionDocPath(sessionId)).data.revision == get(sessionDocPath(sessionId)).data.revision + 1
+        && getAfter(sessionDocPath(sessionId)).data.updatedAt == request.time;
+    }
+
+    function matchesPostBatchSession(sessionId, classId, dateKey) {
+      return existsAfter(sessionDocPath(sessionId))
+        && getAfter(sessionDocPath(sessionId)).data.teacherId == request.auth.uid
+        && getAfter(sessionDocPath(sessionId)).data.classId == classId
+        && getAfter(sessionDocPath(sessionId)).data.dateKey == dateKey;
+    }
+
     function isValidEmail(val) {
       return val is string
         && val.size() >= 5
@@ -60,8 +187,9 @@ service cloud.firestore {
         && val.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$');
     }
 
-    // Schema & type validation matching js/services/auth-service.js and js/utils/validators.js.
-    // PHONE_RE allows an optional leading '+' followed by 7–20 digits/spaces/()/hyphens (max 21 chars).
+    // ---------- Schema Validators ----------
+
+    // Stage 1 users/{uid} validator (preserved verbatim).
     function isValidUserProfile(data, uid) {
       return data.keys().hasAll(['uid', 'fullName', 'email', 'role', 'status', 'createdAt'])
         && data.keys().hasOnly(['uid', 'fullName', 'email', 'role', 'status', 'createdAt', 'phone', 'subject'])
@@ -88,7 +216,103 @@ service cloud.firestore {
         ));
     }
 
-    // ---------- Users Collection: users/{uid} ----------
+    function isValidClass(data, classId) {
+      return data.keys().hasAll(['classId', 'teacherId', 'name', 'isArchived', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'classId', 'teacherId', 'name', 'subject', 'gradeLevel', 'academicYear',
+          'isArchived', 'createdAt', 'updatedAt'
+        ])
+        && isValidEntityId(classId)
+        && data.classId == classId
+        && isValidUid(data.teacherId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && (!('subject' in data) || (data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 60))
+        && (!('gradeLevel' in data) || (data.gradeLevel is string && data.gradeLevel.size() >= 1 && data.gradeLevel.size() <= 30))
+        && (!('academicYear' in data) || (data.academicYear is string && data.academicYear.size() >= 1 && data.academicYear.size() <= 20))
+        && data.isArchived is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudent(data, classId, studentId) {
+      return data.keys().hasAll(['studentId', 'classId', 'teacherId', 'fullName', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'studentId', 'classId', 'teacherId', 'fullName', 'studentCode',
+          'guardianPhone', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidEntityId(studentId)
+        && isValidEntityId(classId)
+        && data.studentId == studentId
+        && data.classId == classId
+        && isValidUid(data.teacherId)
+        && data.fullName is string
+        && data.fullName.size() >= 2
+        && data.fullName.size() <= 80
+        && (!('studentCode' in data) || (data.studentCode is string && data.studentCode.size() >= 1 && data.studentCode.size() <= 30))
+        && (!('guardianPhone' in data) || isValidPhone(data.guardianPhone))
+        && data.status in ['active', 'inactive']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendanceSession(data, sessionId) {
+      return data.keys().hasAll([
+          'sessionId', 'teacherId', 'classId', 'className', 'dateKey',
+          'totalStudents', 'presentCount', 'lateCount', 'absentCount',
+          'submissionStatus', 'revision', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sessionId', 'teacherId', 'classId', 'className', 'dateKey',
+          'totalStudents', 'presentCount', 'lateCount', 'absentCount',
+          'submissionStatus', 'revision', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidEntityId(data.classId)
+        && isValidDateKey(data.dateKey)
+        && data.sessionId == data.classId + '_' + data.dateKey
+        && sessionId == data.sessionId
+        && isValidUid(data.teacherId)
+        && data.className is string
+        && data.className.size() >= 1
+        && data.className.size() <= 80
+        && data.presentCount is int && data.presentCount >= 0 && data.presentCount <= 500
+        && data.lateCount is int && data.lateCount >= 0 && data.lateCount <= 500
+        && data.absentCount is int && data.absentCount >= 0 && data.absentCount <= 500
+        && data.totalStudents is int && data.totalStudents >= 1 && data.totalStudents <= 500
+        && (data.presentCount + data.lateCount + data.absentCount) == data.totalStudents
+        && data.submissionStatus in ['in_progress', 'completed']
+        && data.revision is int && data.revision >= 1
+        && (!('notes' in data) || (data.notes is string && data.notes.size() >= 1 && data.notes.size() <= 300))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendanceEntry(data, sessionId, studentId) {
+      return data.keys().hasAll([
+          'studentId', 'sessionId', 'classId', 'teacherId', 'dateKey',
+          'studentName', 'status', 'markedAt'
+        ])
+        && data.keys().hasOnly([
+          'studentId', 'sessionId', 'classId', 'teacherId', 'dateKey',
+          'studentName', 'status', 'note', 'markedAt'
+        ])
+        && isValidEntityId(studentId)
+        && isValidEntityId(data.classId)
+        && isValidDateKey(data.dateKey)
+        && data.studentId == studentId
+        && data.sessionId == sessionId
+        && sessionId == data.classId + '_' + data.dateKey
+        && isValidUid(data.teacherId)
+        && data.studentName is string
+        && data.studentName.size() >= 2
+        && data.studentName.size() <= 80
+        && data.status in ['present', 'late', 'absent']
+        && (!('note' in data) || (data.note is string && data.note.size() >= 1 && data.note.size() <= 200))
+        && data.markedAt is timestamp;
+    }
+
+    // ---------- 1. Users Collection: users/{uid} (Stage 1 — Preserved) ----------
 
     match /users/{uid} {
       // Users can read their own profile (including disabled accounts so loginUser()
@@ -147,6 +371,146 @@ service cloud.firestore {
       // Prevent client-side profile deletion to preserve attendance audit history.
       // Deactivate teacher accounts by setting status = 'disabled' instead.
       allow delete: if false;
+    }
+
+    // ---------- 2. Teacher Classes: classes/{classId} ----------
+
+    match /classes/{classId} {
+      allow get, list: if isActiveTeacher()
+        && existing().teacherId == request.auth.uid;
+
+      allow create: if isActiveTeacher()
+        && isValidClass(incoming(), classId)
+        && incoming().teacherId == request.auth.uid
+        && incoming().isArchived == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isActiveTeacher()
+        && existing().teacherId == request.auth.uid
+        && isValidClass(incoming(), classId)
+        && incoming().classId == existing().classId
+        && incoming().teacherId == existing().teacherId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'subject', 'gradeLevel', 'academicYear',
+          'isArchived', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      // ---------- 3. Class Students: classes/{classId}/students/{studentId} ----------
+
+      match /students/{studentId} {
+        allow get, list: if isActiveTeacher()
+          && existing().teacherId == request.auth.uid
+          && isOwnedClass(classId);
+
+        allow create: if isActiveTeacher()
+          && isOwnedActiveClass(classId)
+          && isValidStudent(incoming(), classId, studentId)
+          && incoming().teacherId == request.auth.uid
+          && incoming().status == 'active'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isActiveTeacher()
+          && existing().teacherId == request.auth.uid
+          && isOwnedClass(classId)
+          && isValidStudent(incoming(), classId, studentId)
+          && incoming().studentId == existing().studentId
+          && incoming().classId == existing().classId
+          && incoming().teacherId == existing().teacherId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'studentCode', 'guardianPhone', 'status', 'updatedAt'
+          ]);
+
+        allow delete: if false;
+      }
+    }
+
+    // ---------- 4. Daily Attendance Sessions: attendanceSessions/{sessionId} ----------
+
+    match /attendanceSessions/{sessionId} {
+      allow get, list: if isActiveTeacher()
+        && existing().teacherId == request.auth.uid;
+
+      allow create: if isActiveTeacher()
+        && isValidAttendanceSession(incoming(), sessionId)
+        && incoming().teacherId == request.auth.uid
+        && isOwnedActiveClass(incoming().classId)
+        && incoming().revision == 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isActiveTeacher()
+        && existing().teacherId == request.auth.uid
+        && isOwnedClass(existing().classId)
+        && isValidAttendanceSession(incoming(), sessionId)
+        && incoming().sessionId == existing().sessionId
+        && incoming().teacherId == existing().teacherId
+        && incoming().classId == existing().classId
+        && incoming().dateKey == existing().dateKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().revision == existing().revision + 1
+        && (existing().submissionStatus != 'completed' || incoming().submissionStatus == 'completed')
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'className', 'totalStudents', 'presentCount', 'lateCount',
+          'absentCount', 'submissionStatus', 'revision', 'notes', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      // ---------- 5. Student Attendance Entries: attendanceSessions/{sessionId}/entries/{studentId} ----------
+
+      match /entries/{studentId} {
+        allow get, list: if isActiveTeacher()
+          && existing().teacherId == request.auth.uid
+          && isOwnedSession(sessionId);
+
+        // Allowed ONLY when:
+        //  (a) Parent session is created in this same batch (<= 15 students), OR
+        //  (b) Parent session is 'in_progress' (chunked / resumed > 15), OR
+        //  (c) Parent session is 'completed' AND atomically updated (revision + 1) in this batch.
+        allow create: if isActiveTeacher()
+          && isValidAttendanceEntry(incoming(), sessionId, studentId)
+          && incoming().teacherId == request.auth.uid
+          && incoming().markedAt == request.time
+          && matchesPostBatchSession(sessionId, incoming().classId, incoming().dateKey)
+          && isOwnedActiveStudent(incoming().classId, studentId)
+          && (
+            isSessionCreatedOrInProgress(sessionId)
+            || isCompletedSessionEditedInBatch(sessionId)
+          );
+
+        // Allowed ONLY when:
+        //  (a) Parent session is 'in_progress' (idempotent resume before finalization), OR
+        //  (b) Parent session is 'completed' AND atomically updated (revision + 1) in this batch.
+        allow update: if isActiveTeacher()
+          && existing().teacherId == request.auth.uid
+          && isValidAttendanceEntry(incoming(), sessionId, studentId)
+          && incoming().studentId == existing().studentId
+          && incoming().sessionId == existing().sessionId
+          && incoming().classId == existing().classId
+          && incoming().teacherId == existing().teacherId
+          && incoming().dateKey == existing().dateKey
+          && incoming().markedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'studentName', 'status', 'note', 'markedAt'
+          ])
+          && matchesPostBatchSession(sessionId, existing().classId, existing().dateKey)
+          && isOwnedStudent(existing().classId, studentId)
+          && (
+            isSessionInProgress(sessionId)
+            || isCompletedSessionEditedInBatch(sessionId)
+          );
+
+        allow delete: if false;
+      }
     }
   }
 }

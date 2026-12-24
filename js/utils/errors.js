@@ -8,6 +8,7 @@ const COMMON = {
   "auth/too-many-requests": "Too many attempts. Please wait a few minutes and try again.",
   "auth/api-key-not-valid.-please-pass-a-valid-api-key.": "The app is not configured correctly. Please contact support.",
   "unavailable": "We can't reach the server right now. Please check your connection.",
+  "failed-precondition": "A required Firestore index is still being set up. Please publish firestore.indexes.json and try again.",
 };
 
 const LOGIN = {
@@ -30,8 +31,32 @@ const REGISTER = {
   "permission-denied": "We couldn't save your profile. Please try again, or contact support.",
 };
 
+const PROFILE = {
+  ...COMMON,
+  "permission-denied": "You don't have permission to update this profile.",
+};
+
+const CLASS_ERRORS = {
+  ...COMMON,
+  "permission-denied": "You don't have permission to access or modify this class. Ensure the latest Firestore rules are published.",
+  "edutrack/invalid-class": "Please check the class details and try again.",
+  "edutrack/invalid-student": "Please check the student details and try again.",
+};
+
+const ATTENDANCE_ERRORS = {
+  ...COMMON,
+  "permission-denied": "Attendance write was blocked by security rules. Ensure the latest rules are published and you own this class.",
+  "edutrack/session-already-completed": "Attendance has already been completed for this class and date. Open Edit mode to update it.",
+  "edutrack/session-in-progress": "An incomplete attendance submission already exists for this class and date. Resume it to finish saving.",
+  "edutrack/no-active-students": "Add at least one active student to this class before taking attendance.",
+  "edutrack/no-changes": "No changes were detected in this attendance session.",
+};
+
 const FALLBACK = "Something went wrong. Please try again.";
 
 export const loginErrorMessage = (err) => LOGIN[err?.code] || FALLBACK;
 export const registerErrorMessage = (err) => REGISTER[err?.code] || FALLBACK;
 export const resetErrorMessage = (err) => COMMON[err?.code] || FALLBACK;
+export const profileErrorMessage = (err) => PROFILE[err?.code] || FALLBACK;
+export const classErrorMessage = (err) => CLASS_ERRORS[err?.code] || FALLBACK;
+export const attendanceErrorMessage = (err) => ATTENDANCE_ERRORS[err?.code] || FALLBACK;

@@ -7,9 +7,9 @@
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
-    "build": "node --check server.js && node --check js/main.js && node --check js/firebase-config.js && node --check js/firebase.js && node --check js/pages/login.js && node --check js/pages/register.js && node --check js/services/auth-service.js && node --check js/services/session.js && node --check js/utils/errors.js && node --check js/utils/ui.js && node --check js/utils/validators.js && node --check tests/firestore.rules.test.mjs",
-    "lint": "npm run build && ./node_modules/.bin/eslint firestore.rules && node --test tests/auth-utils.test.mjs",
-    "test": "node --test tests/auth-utils.test.mjs",
+    "build": "node --check server.js && node --check js/main.js && node --check js/firebase-config.js && node --check js/firebase.js && node --check js/pages/login.js && node --check js/pages/register.js && node --check js/pages/dashboard.js && node --check js/services/auth-service.js && node --check js/services/class-service.js && node --check js/services/attendance-service.js && node --check js/services/session.js && node --check js/utils/attendance-stats.js && node --check js/utils/errors.js && node --check js/utils/ui.js && node --check js/utils/validators.js && node --check tests/auth-utils.test.mjs && node --check tests/dashboard-utils.test.mjs && node --check tests/firestore.rules.test.mjs",
+    "lint": "npm run build && ./node_modules/.bin/eslint firestore.rules && node --test tests/auth-utils.test.mjs tests/dashboard-utils.test.mjs",
+    "test": "node --test tests/auth-utils.test.mjs tests/dashboard-utils.test.mjs",
     "test:rules": "firebase emulators:exec --only firestore \"node --test tests/firestore.rules.test.mjs\""
   },
   "dependencies": {
