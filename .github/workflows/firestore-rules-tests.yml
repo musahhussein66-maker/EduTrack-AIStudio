@@ -1,0 +1,70 @@
+name: EduTrack Verification & Firestore Rules Tests
+
+on:
+  push:
+    # Confirm your GitHub repository's default branch (e.g. main or master)
+    # under Settings -> Branches and update both branch lists if different.
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firestore-rules-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, ESLint, Unit Tests & Firestore Rules Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up Java JDK 25 (required by Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Verify runtime versions
+        run: |
+          node -v
+          npm -v
+          java -version
+
+      - name: Install project dependencies (without writing a lockfile)
+        run: npm install --no-package-lock
+
+      - name: Install Firebase CLI
+        run: |
+          npm install -g firebase-tools
+          firebase --version
+
+      - name: Cache Firestore Emulator binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/firebase/emulators
+          key: ${{ runner.os }}-firebase-emulators-v1
+
+      - name: 1. Build (syntax checks)
+        run: npm run build
+
+      - name: 2. ESLint (Firestore security rules)
+        run: ./node_modules/.bin/eslint firestore.rules
+
+      - name: 3. JavaScript unit tests
+        run: npm test
+
+      - name: 4. Firestore Emulator security rules tests
+        run: firebase emulators:exec --only firestore --project demo-edutrack-rules-test "node --test tests/firestore.rules.test.mjs"

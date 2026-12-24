@@ -34,7 +34,8 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RULES_PATH = path.resolve(__dirname, "../firestore.rules");
-const PROJECT_ID = "edutrack-rules-test";
+const PROJECT_ID =
+  process.env.GCLOUD_PROJECT || "demo-edutrack-rules-test";
 
 const TEACHER_1 = { uid: "teacher_uid_001", email: "grace@school.edu" };
 const TEACHER_2 = { uid: "oidc.google|teacher:002", email: "david@school.edu" };
