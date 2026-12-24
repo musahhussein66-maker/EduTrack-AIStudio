@@ -1,0 +1,143 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny: block all access to any collection not explicitly matched below.
+    // Future collections (e.g., attendance, school settings, reports) remain locked
+    // until their dedicated Stage 2+ rules are added.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Shared Helpers ----------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function callerDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    // Admin access is verified strictly against the caller's Firestore profile document
+    // (provisioned by the school owner in Firebase Console) — never from client input.
+    function isActiveAdmin() {
+      return isSignedIn()
+        && exists(callerDocPath())
+        && get(callerDocPath()).data.role == 'admin'
+        && get(callerDocPath()).data.status == 'active';
+    }
+
+    function isValidEmail(val) {
+      return val is string
+        && val.size() >= 5
+        && val.size() <= 254
+        && val.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$');
+    }
+
+    // Schema & type validation matching js/services/auth-service.js and js/utils/validators.js.
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'fullName', 'email', 'role', 'status', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'fullName', 'email', 'role', 'status', 'createdAt', 'phone', 'subject'])
+        && data.uid is string
+        && data.uid == uid
+        && isValidId(data.uid)
+        && data.fullName is string
+        && data.fullName.size() >= 2
+        && data.fullName.size() <= 80
+        && isValidEmail(data.email)
+        && data.role in ['teacher', 'admin']
+        && data.status in ['active', 'disabled']
+        && data.createdAt is timestamp
+        && (!('phone' in data) || (
+          data.phone is string
+          && data.phone.size() >= 7
+          && data.phone.size() <= 20
+          && data.phone.matches('^\\+?[0-9\\s()\\-]{7,20}$')
+        ))
+        && (!('subject' in data) || (
+          data.subject is string
+          && data.subject.size() >= 1
+          && data.subject.size() <= 60
+        ));
+    }
+
+    // ---------- Users Collection: users/{uid} ----------
+
+    match /users/{uid} {
+      // Users can read their own profile (including disabled accounts so loginUser()
+      // can show the disabled-account message before signing them out).
+      // Active administrators can read any user profile.
+      allow get: if isSignedIn()
+        && isValidId(uid)
+        && (isOwner(uid) || isActiveAdmin());
+
+      // Only active administrators can list/query the staff directory.
+      allow list: if isActiveAdmin();
+
+      // Public self-registration: authenticated users may only create their own
+      // profile document with role == 'teacher', status == 'active', matching Auth
+      // email, and server timestamp. Admin accounts cannot be self-created.
+      allow create: if isSignedIn()
+        && isValidId(uid)
+        && isOwner(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().role == 'teacher'
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time;
+
+      // Updates enforce full schema validation and lock uid, email, createdAt, and role.
+      // Nobody can promote a user to admin from the client SDK.
+      allow update: if isSignedIn()
+        && isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().role == existing().role
+        && (
+          // Active user updating their own non-privileged profile fields only
+          (
+            isOwner(uid)
+            && existing().status == 'active'
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'subject'])
+          )
+          ||
+          // Active admin managing staff profile fields or enabling/disabling accounts
+          // (admins cannot disable their own account or change anyone's role)
+          (
+            isActiveAdmin()
+            && !(isOwner(uid) && incoming().status != existing().status)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'subject', 'status'])
+          )
+        );
+
+      // Prevent client-side profile deletion to preserve attendance audit history.
+      // Deactivate accounts by setting status = 'disabled' instead.
+      allow delete: if false;
+    }
+  }
+}
