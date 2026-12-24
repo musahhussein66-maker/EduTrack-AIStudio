@@ -29,3 +29,10 @@ export function validateLogin({ email, password }) {
   if (!password) e.password = "Enter your password.";
   return e;
 }
+
+export function validatePasswordReset({ email }) {
+  const e = {};
+  if (!isEmail(email)) e.email = "Enter a valid email address.";
+  return e;
+}
+

@@ -4,22 +4,131 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Log in — EduTrack</title>
+  <meta name="description" content="Sign in to your EduTrack teacher or school administrator account.">
+  <meta name="theme-color" content="#4f46e5">
   <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="../css/base.css">
   <link rel="stylesheet" href="../css/components.css">
   <link rel="stylesheet" href="../css/pages.css">
 </head>
 <body>
-  <main class="stub">
-    <div class="stub__card">
-      <a class="logo" href="../index.html">
-        <svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="11" fill="#4f46e5"/><path d="M11 21.5l6 6L29 14" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="30" cy="30" r="5" fill="#14b8a6" stroke="#4f46e5" stroke-width="2"/></svg>
-        <span>Edu<b>Track</b></span>
-      </a>
-      <h1>Log in</h1>
-      <p>This page is coming in the next milestone, when we add teacher registration and authentication.</p>
-      <a class="btn btn--ghost" href="../index.html">Back to home</a>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <main class="stub" id="main">
+    <div class="stub__card auth-card">
+      <div class="auth-card__head">
+        <a class="logo" href="../index.html" aria-label="EduTrack home">
+          <svg viewBox="0 0 40 40" aria-hidden="true">
+            <rect width="40" height="40" rx="11" fill="#4f46e5"/>
+            <path d="M11 21.5l6 6L29 14" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="30" cy="30" r="5" fill="#14b8a6" stroke="#4f46e5" stroke-width="2"/>
+          </svg>
+          <span>Edu<b>Track</b></span>
+        </a>
+        <div id="auth-heading">
+          <h1>Log in to EduTrack</h1>
+          <p class="auth-card__lead">Sign in with your school email and password to continue.</p>
+        </div>
+      </div>
+
+      <!-- Login Panel -->
+      <section id="login-panel" aria-labelledby="auth-heading">
+        <div id="login-alert" class="alert" role="alert" aria-live="polite" hidden></div>
+
+        <form id="login-form" class="auth-form" novalidate>
+          <div class="field">
+            <label for="email">Email address</label>
+            <input
+              id="email"
+              name="email"
+              type="email"
+              required
+              autocomplete="email"
+              placeholder="you@school.edu"
+              aria-describedby="email-error"
+            >
+            <p class="field__error" id="email-error" aria-live="polite"></p>
+          </div>
+
+          <div class="field">
+            <div class="field__label-row">
+              <label for="password">Password</label>
+              <button type="button" class="link-btn" id="show-reset-btn">Forgot password?</button>
+            </div>
+            <div class="password-wrap">
+              <input
+                id="password"
+                name="password"
+                type="password"
+                required
+                autocomplete="current-password"
+                placeholder="Enter your password"
+                aria-describedby="password-error"
+              >
+              <button
+                type="button"
+                class="password-toggle"
+                data-toggle-password="password"
+                aria-label="Show password"
+                aria-pressed="false"
+              >Show</button>
+            </div>
+            <p class="field__error" id="password-error" aria-live="polite"></p>
+          </div>
+
+          <button class="btn btn--primary btn--full" type="submit">Log in</button>
+        </form>
+
+        <div class="auth-card__footer">
+          <p>New teacher? <a href="register.html">Create an account</a></p>
+          <a class="auth-card__back" href="../index.html">Back to home</a>
+        </div>
+      </section>
+
+      <!-- Password Reset Panel -->
+      <section id="reset-panel" aria-labelledby="auth-heading" hidden>
+        <div id="reset-alert" class="alert" role="alert" aria-live="polite" hidden></div>
+
+        <form id="reset-form" class="auth-form" novalidate>
+          <div class="field">
+            <label for="resetEmail">Email address</label>
+            <input
+              id="resetEmail"
+              name="resetEmail"
+              type="email"
+              required
+              autocomplete="email"
+              placeholder="you@school.edu"
+              aria-describedby="resetEmail-error"
+            >
+            <p class="field__error" id="resetEmail-error" aria-live="polite"></p>
+          </div>
+
+          <button class="btn btn--primary btn--full" type="submit">Send reset link</button>
+        </form>
+
+        <div class="auth-card__footer">
+          <p><button type="button" class="link-btn" id="back-to-login-btn">Back to log in</button></p>
+          <a class="auth-card__back" href="../index.html">Back to home</a>
+        </div>
+      </section>
+
+      <!-- Signed-in Session Panel (Stage 1 before dashboards exist) -->
+      <section id="session-panel" class="session-panel" aria-live="polite" hidden>
+        <div id="session-alert" class="alert alert--success" role="status"></div>
+        <div class="session-panel__meta">
+          <span class="session-panel__name" id="session-name"></span>
+          <span class="session-panel__email" id="session-email"></span>
+          <span class="session-panel__role" id="session-role"></span>
+        </div>
+        <div class="session-panel__actions">
+          <button type="button" class="btn btn--ghost btn--full" id="logout-button">Log out</button>
+          <a class="auth-card__back" href="../index.html">Back to home</a>
+        </div>
+      </section>
     </div>
   </main>
+
+  <script type="module" src="../js/pages/login.js"></script>
 </body>
 </html>

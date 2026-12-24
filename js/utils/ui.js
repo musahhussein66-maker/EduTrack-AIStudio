@@ -41,3 +41,32 @@ export function readForm(form, names, untrimmed = []) {
   }
   return out;
 }
+
+/** Clear a single field's error message and invalid state as the user edits it. */
+export function clearFieldError(form, name) {
+  if (!name) return;
+  const input = form.elements[name];
+  const out = form.querySelector(`#${name}-error`);
+  if (out) out.textContent = "";
+  if (input && input.hasAttribute?.("aria-invalid")) {
+    input.removeAttribute("aria-invalid");
+  }
+}
+
+/** Wire accessible show/hide toggle buttons paired with password inputs via data-toggle-password. */
+export function initPasswordToggles(root = document) {
+  root.querySelectorAll("[data-toggle-password]").forEach((btn) => {
+    const targetId = btn.getAttribute("data-toggle-password");
+    const input = targetId ? document.getElementById(targetId) : null;
+    if (!input) return;
+
+    btn.addEventListener("click", () => {
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      btn.setAttribute("aria-pressed", String(!showing));
+      btn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+      btn.textContent = showing ? "Show" : "Hide";
+    });
+  });
+}
+

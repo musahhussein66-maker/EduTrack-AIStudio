@@ -1,44 +1,179 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Teacher Registration - EduTrack</title>
-<link rel="icon" href="../assets/favicon.svg">
-<link rel="stylesheet" href="../css/base.css">
-<link rel="stylesheet" href="../css/components.css">
-<link rel="stylesheet" href="../css/pages.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Create Teacher Account — EduTrack</title>
+  <meta name="description" content="Register for a teacher account on EduTrack to track school attendance quickly and reliably.">
+  <meta name="theme-color" content="#4f46e5">
+  <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../css/base.css">
+  <link rel="stylesheet" href="../css/components.css">
+  <link rel="stylesheet" href="../css/pages.css">
 </head>
 <body>
-<main class="stub">
-<div class="stub_card">
-<a href="../index.html">EduTrack</a>
-<h1>Create your teacher account</h1>
-<p>Register to start managing your attendance.</p>
+  <a class="skip-link" href="#main">Skip to content</a>
 
-<form id="register-form">
-<label for="fullName">Full name</label>
-<input id="fullName" name="fullName" type="text" required autocomplete="name">
+  <main class="stub" id="main">
+    <div class="stub__card auth-card auth-card--wide">
+      <div class="auth-card__head">
+        <a class="logo" href="../index.html" aria-label="EduTrack home">
+          <svg viewBox="0 0 40 40" aria-hidden="true">
+            <rect width="40" height="40" rx="11" fill="#4f46e5"/>
+            <path d="M11 21.5l6 6L29 14" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="30" cy="30" r="5" fill="#14b8a6" stroke="#4f46e5" stroke-width="2"/>
+          </svg>
+          <span>Edu<b>Track</b></span>
+        </a>
+        <div id="register-heading">
+          <h1>Create your teacher account</h1>
+          <p class="auth-card__lead">Register with your school details to start managing your attendance.</p>
+        </div>
+      </div>
 
-<label for="email">Email address</label>
-<input id="email" name="email" type="email" required autocomplete="email">
+      <section id="register-panel" aria-labelledby="register-heading">
+        <div id="register-alert" class="alert" role="alert" aria-live="polite" hidden></div>
 
-<label for="phone">Phone number</label>
-<input id="phone" name="phone" type="tel" autocomplete="tel">
+        <form id="register-form" class="auth-form" novalidate>
+          <div class="field">
+            <label for="fullName">Full name</label>
+            <input
+              id="fullName"
+              name="fullName"
+              type="text"
+              required
+              minlength="2"
+              maxlength="80"
+              autocomplete="name"
+              placeholder="e.g. Grace Adeyemi"
+              aria-describedby="fullName-error"
+            >
+            <p class="field__error" id="fullName-error" aria-live="polite"></p>
+          </div>
 
-<label for="subject">Subject taught</label>
-<input id="subject" name="subject" type="text">
+          <div class="field">
+            <label for="email">Email address</label>
+            <input
+              id="email"
+              name="email"
+              type="email"
+              required
+              autocomplete="email"
+              placeholder="you@school.edu"
+              aria-describedby="email-error"
+            >
+            <p class="field__error" id="email-error" aria-live="polite"></p>
+          </div>
 
-<label for="password">Password</label>
-<input id="password" name="password" type="password" required minlength="6" autocomplete="new-password">
+          <div class="field-row">
+            <div class="field">
+              <div class="field__label-row">
+                <label for="phone">Phone number</label>
+                <span class="field__optional">Optional</span>
+              </div>
+              <input
+                id="phone"
+                name="phone"
+                type="tel"
+                autocomplete="tel"
+                placeholder="+234 800 000 0000"
+                aria-describedby="phone-error"
+              >
+              <p class="field__error" id="phone-error" aria-live="polite"></p>
+            </div>
 
-<button type="submit">Create account</button>
-<p id="register-message" role="status"></p>
-</form>
+            <div class="field">
+              <div class="field__label-row">
+                <label for="subject">Subject taught</label>
+                <span class="field__optional">Optional</span>
+              </div>
+              <input
+                id="subject"
+                name="subject"
+                type="text"
+                maxlength="60"
+                placeholder="e.g. Mathematics"
+                aria-describedby="subject-error"
+              >
+              <p class="field__error" id="subject-error" aria-live="polite"></p>
+            </div>
+          </div>
 
-<p>Already registered? <a href="login.html">Log in</a></p>
-</div>
-</main>
-<script type="module" src="../js/pages/register.js"></script>
+          <div class="field">
+            <label for="password">Password</label>
+            <div class="password-wrap">
+              <input
+                id="password"
+                name="password"
+                type="password"
+                required
+                minlength="8"
+                autocomplete="new-password"
+                placeholder="Create a strong password"
+                aria-describedby="password-hint password-error"
+              >
+              <button
+                type="button"
+                class="password-toggle"
+                data-toggle-password="password"
+                aria-label="Show password"
+                aria-pressed="false"
+              >Show</button>
+            </div>
+            <p class="field__hint" id="password-hint">Use at least 8 characters with at least one letter and one number.</p>
+            <p class="field__error" id="password-error" aria-live="polite"></p>
+          </div>
+
+          <div class="field">
+            <label for="confirmPassword">Confirm password</label>
+            <div class="password-wrap">
+              <input
+                id="confirmPassword"
+                name="confirmPassword"
+                type="password"
+                required
+                minlength="8"
+                autocomplete="new-password"
+                placeholder="Re-enter your password"
+                aria-describedby="confirmPassword-error"
+              >
+              <button
+                type="button"
+                class="password-toggle"
+                data-toggle-password="confirmPassword"
+                aria-label="Show confirm password"
+                aria-pressed="false"
+              >Show</button>
+            </div>
+            <p class="field__error" id="confirmPassword-error" aria-live="polite"></p>
+          </div>
+
+          <p class="auth-note">Self-registration creates a teacher account. School administrator accounts are provisioned by your school.</p>
+
+          <button class="btn btn--primary btn--full" type="submit">Create account</button>
+        </form>
+
+        <div class="auth-card__footer">
+          <p>Already registered? <a href="login.html">Log in</a></p>
+          <a class="auth-card__back" href="../index.html">Back to home</a>
+        </div>
+      </section>
+
+      <section id="session-panel" class="session-panel" aria-live="polite" hidden>
+        <div id="session-alert" class="alert alert--success" role="status"></div>
+        <div class="session-panel__meta">
+          <span class="session-panel__name" id="session-name"></span>
+          <span class="session-panel__email" id="session-email"></span>
+          <span class="session-panel__role" id="session-role"></span>
+        </div>
+        <div class="session-panel__actions">
+          <button type="button" class="btn btn--ghost btn--full" id="logout-button">Log out</button>
+          <a class="auth-card__back" href="../index.html">Back to home</a>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script type="module" src="../js/pages/register.js"></script>
 </body>
 </html>

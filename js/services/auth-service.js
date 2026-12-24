@@ -50,8 +50,8 @@ export async function registerTeacher({ fullName, email, password, phone, subjec
   if (subject) profile.subject = subject;
 
   try {
-    await setDoc(doc(db, "users", user.uid), profile);
     await updateProfile(user, { displayName: fullName });
+    await setDoc(doc(db, "users", user.uid), profile);
   } catch (err) {
     // Roll back so we never leave an Auth account without a profile (it could not use the app).
     await user.delete().catch(() => {});
