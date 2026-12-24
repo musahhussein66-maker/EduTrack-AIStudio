@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EduTrack — Teacher Attendance Management for Schools</title>
+  <meta name="description" content="EduTrack is a modern teacher attendance system for schools: GPS-verified check-in, automatic late detection, live admin dashboards, reports and reminders — even on slow connections.">
+  <meta name="theme-color" content="#4f46e5">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/landing.css">
+  <script>document.documentElement.classList.add('js');</script>
+  <script src="js/main.js" defer></script>
+</head>
+<body>
+  <!-- SVG icon sprite: defined once, reused with <use href="#id">. Keeps the page small. -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-logo" viewBox="0 0 40 40">
+        <rect width="40" height="40" rx="11" fill="#4f46e5"/>
+        <path d="M11 21.5l6 6L29 14" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="30" cy="30" r="5" fill="#14b8a6" stroke="#4f46e5" stroke-width="2"/>
+      </symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s7-5.6 7-11a7 7 0 10-14 0c0 5.4 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></g></symbol>
+      <symbol id="i-user" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="8" r="3.5"/><path d="M3.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6M19 8v6M16 11h6"/></g></symbol>
+      <symbol id="i-dash" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="10" rx="2"/><rect x="13" y="3" width="8" height="6" rx="2"/><rect x="13" y="11" width="8" height="10" rx="2"/><rect x="3" y="15" width="8" height="6" rx="2"/></g></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g></symbol>
+      <symbol id="i-history" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12a8.5 8.5 0 102.6-6.1L3.5 8.5"/><path d="M3.5 3.5v5h5M12 8v4l2.5 2"/></g></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l10 18H2L12 3z"/><path d="M12 10v5M12 18h.01"/></g></symbol>
+      <symbol id="i-users" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 010 6.8M18 14.4c2.2.7 3.5 2.7 3.5 5.6"/></g></symbol>
+      <symbol id="i-chart" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V4M4 20h16"/><rect x="8" y="12" width="3" height="5" rx=".8"/><rect x="13" y="8" width="3" height="9" rx=".8"/><rect x="18" y="5" width="2" height="12" rx=".8"/></g></symbol>
+      <symbol id="i-bell" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 17V11a6 6 0 1112 0v6l1.5 2h-15L6 17z"/><path d="M10 21a2 2 0 004 0"/></g></symbol>
+      <symbol id="i-cloud" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a4.5 4.5 0 01-.6-8.96A6 6 0 0118 10.5 3.75 3.75 0 0117.25 18H7z"/><path d="M12 11v5m0 0l-2-2m2 2l2-2"/></g></symbol>
+    </defs>
+  </svg>
+
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <!-- ============ HEADER ============ -->
+  <header class="site-header" id="site-header">
+    <nav class="container nav" aria-label="Main">
+      <a class="logo" href="#top" aria-label="EduTrack home">
+        <svg aria-hidden="true"><use href="#i-logo"/></svg>
+        <span>Edu<b>Track</b></span>
+      </a>
+
+      <button class="nav__toggle" id="nav-toggle" aria-expanded="false" aria-controls="nav-menu" aria-label="Toggle menu">
+        <span class="bar"></span>
+      </button>
+
+      <div class="nav__menu" id="nav-menu">
+        <ul class="nav__links">
+          <li><a href="#features">Features</a></li>
+          <li><a href="#how-it-works">How it works</a></li>
+          <li><a href="#get-started">Contact</a></li>
+        </ul>
+        <div class="nav__actions">
+          <a class="nav__login" href="pages/login.html">Log in</a>
+          <a class="btn btn--primary btn--sm" href="pages/register.html" id="nav-get-started">Get Started</a>
+        </div>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main">
+    <!-- ============ HERO ============ -->
+    <section class="hero" id="top">
+      <div class="container hero__grid">
+        <div class="hero__copy">
+          <h1>Teacher attendance, <em>simply&nbsp;right.</em></h1>
+          <p class="lead">
+            EduTrack lets teachers check in and out from their phone, verifies they are on school grounds with GPS,
+            and gives administrators a live view of who is present, late or absent&nbsp;— no paper registers, no guesswork.
+          </p>
+          <div class="hero__cta">
+            <a class="btn btn--primary btn--lg" href="pages/register.html" id="hero-get-started">
+              Get Started <svg aria-hidden="true"><use href="#i-arrow"/></svg>
+            </a>
+            <a class="btn btn--ghost btn--lg" href="#features" id="hero-learn-more">See features</a>
+          </div>
+          <ul class="hero__points">
+            <li><svg aria-hidden="true"><use href="#i-check"/></svg>GPS-verified</li>
+            <li><svg aria-hidden="true"><use href="#i-check"/></svg>Works offline</li>
+            <li><svg aria-hidden="true"><use href="#i-check"/></svg>Light on low-end phones</li>
+          </ul>
+        </div>
+
+        <!-- Decorative product preview (hidden from screen readers) -->
+        <div class="preview" aria-hidden="true">
+          <div class="preview__card">
+            <div class="preview__top">
+              <div>
+                <div class="preview__date" id="preview-date">Tuesday, 22 December</div>
+                <div class="preview__hello">Good morning, Mrs. Adeyemi</div>
+              </div>
+              <span class="chip chip--ok">On time</span>
+            </div>
+            <div class="preview__clock">
+              <div class="preview__time" id="preview-time">07:42</div>
+              <div class="preview__label">Ready to check in</div>
+              <button class="preview__btn" tabindex="-1">Check in</button>
+            </div>
+            <div class="preview__gps">
+              <svg><use href="#i-pin"/></svg>
+              <span>Location verified · <strong>42 m</strong> from school</span>
+            </div>
+            <div class="preview__week">
+              <div>Mon<span class="preview__dot"></span></div>
+              <div>Tue<span class="preview__dot preview__dot--late"></span></div>
+              <div>Wed<span class="preview__dot"></span></div>
+              <div>Thu<span class="preview__dot"></span></div>
+              <div>Fri<span class="preview__dot preview__dot--next"></span></div>
+            </div>
+          </div>
+          <div class="preview__float">
+            <span class="ico"><svg><use href="#i-users"/></svg></span>
+            <span>38 of 41 present<small>Admin live view</small></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ FEATURES ============ -->
+    <section class="section features" id="features">
+      <div class="container">
+        <div class="section-head section-head--center reveal">
+          <span class="eyebrow">Features</span>
+          <h2>Everything a school needs to track attendance</h2>
+          <p class="lead">One simple system for teachers and administrators, designed to be fast, fair and reliable.</p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="feature reveal">
+            <span class="feature__icon"><svg aria-hidden="true"><use href="#i-user"/></svg></span>
+            <h3>Teacher accounts</h3>
+            <p>Secure registration and sign-in so every teacher has their own private attendance record.</p>
+          </article>
+          <article class="feature reveal" style="--d:.05s">
+            <span class="feature__icon"><svg aria-hidden="true"><use href="#i-clock"/></svg></span>
+            <h3>One-tap check-in &amp; out</h3>
+            <p>Teachers record arrival and departure in a single tap from the personal dashboard.</p>
+          </article>
+          <article class="feature reveal" style="--d:.1s">
+            <span class="feature__icon"><svg aria-hidden="true"><use href="#i-pin"/></svg></span>
+            <h3>GPS verification</h3>
+            <p>Check-ins are confirmed against the school’s location, so records are honest and trusted.</p>
+          </article>
+          <article class="feature reveal">
+            <span class="feature__icon"><svg aria-hidden="true"><use href="#i-alert"/></svg></span>
+            <h3>Automatic late detection</h3>
+            <p>Arrivals after the school start time are flagged as late instantly — no manual marking.</p>
+          </article>
+          <article class="feature reveal" style="--d:.05s">
+            <span class="feature__icon"><svg aria-hidden="true"><use href="#i-history"/></svg></span>
+            <h3>Attendance history</h3>
+            <p>Teachers can review their own past check-ins, check-outs and late arrivals at any time.</p>
+          </article>
+          <article class="feature reveal" style="--d:.1s">
+            <span class="feature__icon"><svg aria-hidden="true"><use href="#i-users"/></svg></span>
+            <h3>Admin dashboard</h3>
+            <p>See who is present, late or absent today in one clear view, as it happens.</p>
+          </article>
+          <article class="feature reveal">
+            <span class="feature__icon"><svg aria-hidden="true"><use href="#i-chart"/></svg></span>
+            <h3>Attendance reports</h3>
+            <p>Generate daily, weekly and monthly summaries for staff meetings and record keeping.</p>
+          </article>
+          <article class="feature reveal" style="--d:.05s">
+            <span class="feature__icon"><svg aria-hidden="true"><use href="#i-bell"/></svg></span>
+            <h3>Teacher reminders</h3>
+            <p>Gentle reminders help teachers remember to check in and out on time.</p>
+          </article>
+          <article class="feature reveal" style="--d:.1s">
+            <span class="feature__icon"><svg aria-hidden="true"><use href="#i-cloud"/></svg></span>
+            <h3>Offline-friendly</h3>
+            <p>Poor signal? Check-ins are saved on the device and synced automatically when you’re back online.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ HOW IT WORKS ============ -->
+    <section class="section" id="how-it-works">
+      <div class="container">
+        <div class="section-head section-head--center reveal">
+          <span class="eyebrow">How it works</span>
+          <h2>From the school gate to the report, in three steps</h2>
+        </div>
+        <ol class="steps">
+          <li class="step reveal">
+            <h3>Create your account</h3>
+            <p>Teachers register with their school details and are ready to go in under a minute.</p>
+          </li>
+          <li class="step reveal" style="--d:.08s">
+            <h3>Check in at school</h3>
+            <p>Tap check-in on arrival. EduTrack confirms your location and stamps the exact time.</p>
+          </li>
+          <li class="step reveal" style="--d:.16s">
+            <h3>Admins stay informed</h3>
+            <p>Leadership sees live attendance and can export reports whenever they need them.</p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- ============ CALL TO ACTION ============ -->
+    <section class="section" id="get-started" style="padding-top:0">
+      <div class="container">
+        <div class="cta reveal">
+          <h2>Ready to simplify attendance at your school?</h2>
+          <p>Join EduTrack and give your staff and administrators a faster, fairer way to keep track of every school day.</p>
+          <a class="btn btn--light btn--lg" href="pages/register.html" id="cta-get-started">
+            Get Started <svg aria-hidden="true"><use href="#i-arrow"/></svg>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ============ FOOTER ============ -->
+  <footer class="site-footer">
+    <div class="container footer__grid">
+      <div class="footer__about">
+        <a class="logo" href="#top"><svg aria-hidden="true"><use href="#i-logo"/></svg><span>Edu<b>Track</b></span></a>
+        <p>Modern teacher attendance management for schools — accurate, simple and built for every device.</p>
+      </div>
+      <nav class="footer__col" aria-label="Product">
+        <h3>Product</h3>
+        <ul>
+          <li><a href="#features">Features</a></li>
+          <li><a href="#how-it-works">How it works</a></li>
+          <li><a href="pages/register.html">Get Started</a></li>
+        </ul>
+      </nav>
+      <nav class="footer__col" aria-label="Account">
+        <h3>Account</h3>
+        <ul>
+          <li><a href="pages/login.html">Log in</a></li>
+          <li><a href="pages/register.html">Register</a></li>
+        </ul>
+      </nav>
+      <nav class="footer__col" aria-label="Company">
+        <h3>Company</h3>
+        <ul>
+          <li><a href="#top">About EduTrack</a></li>
+          <li><a href="#get-started">Contact</a></li>
+        </ul>
+      </nav>
+    </div>
+    <div class="container footer__bottom">
+      <span>&copy; <span id="year">2026</span> EduTrack. All rights reserved.</span>
+      <span>Built for schools.</span>
+    </div>
+  </footer>
+</body>
+</html>
