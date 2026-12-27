@@ -32,7 +32,11 @@ import {
   buildSessionId,
   computeEntryCounts,
   planInProgressChunks,
-  planAtomicEditBatches,
+  normalizeAttendanceEntry,
+  normalizeSessionNote,
+  runEditCompletedAttendance,
+  runClearInterruptedEditFlag,
+  runContinueInterruptedEdit,
 } from "../utils/attendance-stats.js";
 
 export const ATTENDANCE_STATUS = Object.freeze({
@@ -47,27 +51,27 @@ export const SESSION_STATUS = Object.freeze({
 });
 
 function buildEntryCreatePayload({ teacherId, classId, sessionId, dateKey, entry }) {
+  const normalized = normalizeAttendanceEntry(entry);
   const payload = {
-    studentId: String(entry.studentId).trim(),
+    studentId: normalized.studentId,
     sessionId,
     classId,
     teacherId,
     dateKey,
-    studentName: String(entry.studentName ?? "").trim(),
-    status: entry.status,
+    studentName: normalized.studentName,
+    status: normalized.status,
     markedAt: serverTimestamp(),
   };
-  const cleanNote = String(entry.note ?? "").trim();
-  if (cleanNote) payload.note = cleanNote;
+  if (normalized.note) payload.note = normalized.note;
   return payload;
 }
 
 function buildEntryUpdatePayload(entry) {
-  const cleanNote = String(entry.note ?? "").trim();
+  const normalized = normalizeAttendanceEntry(entry);
   return {
-    studentName: String(entry.studentName ?? "").trim(),
-    status: entry.status,
-    note: cleanNote ? cleanNote : deleteField(),
+    studentName: normalized.studentName,
+    status: normalized.status,
+    note: normalized.note ? normalized.note : deleteField(),
     markedAt: serverTimestamp(),
   };
 }
@@ -414,114 +418,42 @@ export async function resumeInProgressAttendance({
   return getAttendanceSessionFromServer(sessionId);
 }
 
-/**
- * Intentionally edit a 'completed' attendance session using fresh server-verified data.
- * - Rejects edits against 'in_progress' sessions.
- * - Detects concurrent modifications via optimistic revision check against server state.
- * - Rejects duplicate studentId inputs and new entry creation before batching.
- * - Commits <= 4 existing-entry updates per atomic batch with parent revision + 1 (2 + 4*M <= 18 worst-case calls).
- * - Sets editInProgress: true on intermediate chunks of multi-batch edits and clears it
- *   (along with deferred notes/className updates) on the final chunk so interrupted bulk
- *   edits never silently appear as cleanly completed edits.
- */
-export async function editCompletedAttendance({
-  teacherId,
-  session,
-  nextEntries,
-  className,
-  notes = "",
-  confirmClearInterruptedEdit = false,
-  onProgress,
-}) {
-  if (!session?.sessionId || session.submissionStatus !== SESSION_STATUS.COMPLETED) {
-    throw Object.assign(new Error("Only completed sessions can be edited"), {
-      code: "edutrack/session-in-progress",
-    });
-  }
-  assertUniqueStudentEntries(nextEntries);
+const firestoreRecoveryDeps = {
+  getSessionFromServer: getAttendanceSessionFromServer,
+  listEntriesFromServer: listSessionEntriesFromServer,
 
-  const sessionId = session.sessionId;
-  const sessionRef = doc(db, "attendanceSessions", sessionId);
-
-  // Fetch authoritative server state instead of trusting caller/cache snapshots.
-  const [freshSession, freshEntries] = await Promise.all([
-    getAttendanceSessionFromServer(sessionId),
-    listSessionEntriesFromServer(teacherId, sessionId),
-  ]);
-
-  if (!freshSession) {
-    throw Object.assign(new Error("Session does not exist"), {
-      code: "edutrack/session-conflict",
-    });
-  }
-  if (freshSession.submissionStatus !== SESSION_STATUS.COMPLETED) {
-    throw Object.assign(new Error("Session is in progress"), {
-      code: "edutrack/session-in-progress",
-      session: freshSession,
-    });
-  }
-  if (Number(freshSession.revision) !== Number(session.revision)) {
-    throw Object.assign(new Error("Session was modified on another tab or device"), {
-      code: "edutrack/session-conflict",
-      session: freshSession,
-    });
-  }
-
-  const cleanClassName = String(className || freshSession.className || "").trim();
-  const cleanNotes = String(notes ?? "").trim();
-  const prevNotes = String(freshSession.notes ?? "").trim();
-
-  const plannedBatches = planAtomicEditBatches(
-    freshEntries,
-    nextEntries,
-    freshSession.revision,
-    MAX_ENTRIES_PER_BATCH
-  );
-
-  if (plannedBatches.length === 0) {
-    const clearingInterrupted = Boolean(freshSession.editInProgress && confirmClearInterruptedEdit);
-    const metadataChanged = cleanNotes !== prevNotes || cleanClassName !== freshSession.className;
-
-    if (!metadataChanged && !clearingInterrupted) {
-      throw Object.assign(new Error("No changes"), { code: "edutrack/no-changes" });
-    }
-
-    const updatePayload = {
-      className: cleanClassName,
-      notes: cleanNotes ? cleanNotes : deleteField(),
-      editInProgress: deleteField(),
-      revision: (Number(freshSession.revision) || 1) + 1,
-      updatedAt: serverTimestamp(),
-    };
-    await updateDoc(sessionRef, updatePayload);
-    return getAttendanceSessionFromServer(sessionId);
-  }
-
-  let updatedCount = 0;
-  const totalChanges = plannedBatches.reduce((sum, b) => sum + b.changes.length, 0);
-
-  for (let i = 0; i < plannedBatches.length; i += 1) {
-    const plan = plannedBatches[i];
+  async commitEntryBatch({ sessionId, sessionUpdate, changes }) {
+    const sessionRef = doc(db, "attendanceSessions", sessionId);
     const batch = writeBatch(db);
 
-    const sessionUpdate = {
-      ...plan.counts,
+    const parentPayload = {
+      presentCount: sessionUpdate.presentCount,
+      lateCount: sessionUpdate.lateCount,
+      absentCount: sessionUpdate.absentCount,
+      totalStudents: sessionUpdate.totalStudents,
       submissionStatus: SESSION_STATUS.COMPLETED,
-      revision: plan.revision,
-      editInProgress: plan.isIntermediate ? true : deleteField(),
+      revision: sessionUpdate.revision,
+      lastBatchId: sessionUpdate.lastBatchId,
       updatedAt: serverTimestamp(),
     };
 
-    // Apply session-level metadata only on the final batch so failed intermediate
-    // chunks never prematurely mutate className or notes.
-    if (plan.isFinal) {
-      sessionUpdate.className = cleanClassName;
-      sessionUpdate.notes = cleanNotes ? cleanNotes : deleteField();
+    if (sessionUpdate.editInProgress === true) {
+      parentPayload.editInProgress = true;
+    } else if (sessionUpdate.clearEditInProgress === true) {
+      parentPayload.editInProgress = deleteField();
     }
 
-    batch.update(sessionRef, sessionUpdate);
+    if (Object.prototype.hasOwnProperty.call(sessionUpdate, "className")) {
+      parentPayload.className = String(sessionUpdate.className ?? "").trim();
+    }
+    if (Object.prototype.hasOwnProperty.call(sessionUpdate, "notes")) {
+      const cleanNotes = normalizeSessionNote(sessionUpdate.notes);
+      parentPayload.notes = cleanNotes ? cleanNotes : deleteField();
+    }
 
-    for (const change of plan.changes) {
+    batch.update(sessionRef, parentPayload);
+
+    for (const change of changes) {
       if (change.op !== "update") {
         throw Object.assign(
           new Error("Cannot create new attendance entries in a completed session"),
@@ -532,30 +464,108 @@ export async function editCompletedAttendance({
       batch.update(entryRef, buildEntryUpdatePayload(change.entry));
     }
 
-    try {
-      await batch.commit();
-    } catch (err) {
-      if (updatedCount > 0) {
-        throw Object.assign(err, {
-          partialEditCommitted: true,
-          savedChanges: updatedCount,
-          totalChanges,
-          remainingChanges: totalChanges - updatedCount,
+    await batch.commit();
+  },
+
+  async runSingleDocTx({
+    sessionId,
+    teacherId,
+    expectedBaseRevision,
+    expectedRevision,
+    batchId,
+    appliesMetadata,
+    className,
+    notes,
+    clearsEditFlag,
+  }) {
+    const sessionRef = doc(db, "attendanceSessions", sessionId);
+
+    return runTransaction(db, async (tx) => {
+      const snap = await tx.get(sessionRef);
+      if (!snap.exists()) {
+        throw Object.assign(new Error("Session does not exist"), {
+          code: "edutrack/session-conflict",
+          session: null,
         });
       }
-      throw err;
-    }
 
-    updatedCount += plan.changes.length;
-    if (typeof onProgress === "function") {
-      onProgress({
-        saved: updatedCount,
-        total: totalChanges,
-        chunk: i + 1,
-        chunks: plannedBatches.length,
-      });
-    }
-  }
+      const data = snap.data();
+      const freshSession = { ...data, sessionId };
 
-  return getAttendanceSessionFromServer(sessionId);
+      if (data.teacherId !== teacherId) {
+        throw Object.assign(new Error("Permission denied"), { code: "permission-denied" });
+      }
+      if (data.submissionStatus !== SESSION_STATUS.COMPLETED) {
+        throw Object.assign(new Error("Session is in progress"), {
+          code: "edutrack/session-in-progress",
+          session: freshSession,
+        });
+      }
+
+      // Case A idempotency: this exact transaction already committed on the server.
+      if (Number(data.revision) === expectedRevision && data.lastBatchId === batchId) {
+        return { alreadyCommitted: true, session: freshSession };
+      }
+
+      if (Number(data.revision) !== expectedBaseRevision) {
+        throw Object.assign(new Error("Session was modified on another tab or device"), {
+          code: "edutrack/session-conflict",
+          session: freshSession,
+        });
+      }
+
+      if (clearsEditFlag && !data.editInProgress) {
+        throw Object.assign(
+          new Error("The interrupted-edit warning was already cleared on another tab or device."),
+          {
+            code: "edutrack/session-conflict",
+            session: freshSession,
+          }
+        );
+      }
+
+      // Strict minimal payload: clear_only writes ONLY editInProgress, lastBatchId, revision, updatedAt.
+      const updatePayload = {
+        revision: expectedRevision,
+        lastBatchId: batchId,
+        updatedAt: serverTimestamp(),
+      };
+      if (clearsEditFlag) {
+        updatePayload.editInProgress = deleteField();
+      }
+      if (appliesMetadata) {
+        updatePayload.className = String(className ?? "").trim();
+        const cleanNotes = normalizeSessionNote(notes);
+        updatePayload.notes = cleanNotes ? cleanNotes : deleteField();
+      }
+
+      tx.update(sessionRef, updatePayload);
+      return { alreadyCommitted: false, session: null };
+    });
+  },
+};
+
+/**
+ * Intentionally edit a 'completed' attendance session using fresh server-verified data,
+ * fixed-length lastBatchId causal tracking, immutable initialWarningActive, and
+ * three-flag completion reporting.
+ */
+export async function editCompletedAttendance(params) {
+  return runEditCompletedAttendance(params, firestoreRecoveryDeps);
+}
+
+/**
+ * Dedicated Option A clear-only action: accepts already-saved server attendance and
+ * clears editInProgress without altering notes, className, counts, or entries.
+ */
+export async function clearInterruptedEditFlag(params) {
+  return runClearInterruptedEditFlag(params, firestoreRecoveryDeps);
+}
+
+/**
+ * Same-tab Option B continuation: resolves uncertain inFlightBatch via Case A/B/C
+ * before reconciling remaining entries and completing the operation.
+ */
+export async function continueInterruptedEdit(params) {
+  return runContinueInterruptedEdit(params, firestoreRecoveryDeps);
 }

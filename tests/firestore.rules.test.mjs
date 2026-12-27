@@ -1416,3 +1416,101 @@ test("19. Non-existent attendanceSessions reads succeed for owner without cross-
     )
   );
 });
+
+test("20. Optional lastBatchId validation, legacy docs, clear_only 4-field update, preserving editInProgress, and cross-teacher denial", async () => {
+  await seedTeacher2Profile();
+  const t1Db = testEnv.authenticatedContext(TEACHER_1.uid, { email: TEACHER_1.email }).firestore();
+  const t2Db = testEnv.authenticatedContext(TEACHER_2.uid, { email: TEACHER_2.email }).firestore();
+
+  const sid = `${CLASS_1_ID}_2026-05-18`;
+  const now = Timestamp.now();
+
+  // Seed legacy completed session WITHOUT lastBatchId and WITH editInProgress: true, notes, className
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, "attendanceSessions", sid), {
+      sessionId: sid,
+      teacherId: TEACHER_1.uid,
+      classId: CLASS_1_ID,
+      className: "JSS 2A",
+      dateKey: "2026-05-18",
+      notes: "Original note",
+      totalStudents: 1,
+      presentCount: 1,
+      lateCount: 0,
+      absentCount: 0,
+      submissionStatus: "completed",
+      editInProgress: true,
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setDoc(doc(db, "attendanceSessions", sid, "entries", "stu01"), {
+      studentId: "stu01",
+      sessionId: sid,
+      classId: CLASS_1_ID,
+      teacherId: TEACHER_1.uid,
+      dateKey: "2026-05-18",
+      studentName: "Student stu01",
+      status: "present",
+      markedAt: now,
+    });
+  });
+
+  // Invalid lastBatchId lengths and characters -> FAIL
+  for (const badId of [
+    "a".repeat(7), // below min 8
+    "a".repeat(65), // above max 64
+    "bad_underscore",
+    "bad/slash",
+    "bad space",
+  ]) {
+    await assertFails(
+      updateDoc(doc(t1Db, "attendanceSessions", sid), {
+        lastBatchId: badId,
+        revision: 2,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  }
+
+  // Min 8 chars -> SUCCEEDS while omitting editInProgress keeps editInProgress === true
+  await assertSucceeds(
+    updateDoc(doc(t1Db, "attendanceSessions", sid), {
+      notes: "Updated note",
+      lastBatchId: "a".repeat(8),
+      revision: 2,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  const afterMeta = await getDoc(doc(t1Db, "attendanceSessions", sid));
+  assert.equal(afterMeta.data().editInProgress, true);
+  assert.equal(afterMeta.data().notes, "Updated note");
+
+  // Teacher 2 cannot clear or update Teacher 1's session
+  await assertFails(
+    updateDoc(doc(t2Db, "attendanceSessions", sid), {
+      editInProgress: deleteField(),
+      lastBatchId: "b".repeat(35),
+      revision: 3,
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Max 64 chars + Option A clear_only 4-field update preserves notes and className
+  await assertSucceeds(
+    updateDoc(doc(t1Db, "attendanceSessions", sid), {
+      editInProgress: deleteField(),
+      lastBatchId: "c".repeat(64),
+      revision: 3,
+      updatedAt: serverTimestamp(),
+    })
+  );
+  const afterClear = await getDoc(doc(t1Db, "attendanceSessions", sid));
+  assert.equal(afterClear.data().editInProgress, undefined);
+  assert.equal(afterClear.data().notes, "Updated note");
+  assert.equal(afterClear.data().className, "JSS 2A");
+  assert.equal(afterClear.data().lastBatchId, "c".repeat(64));
+  assert.equal(afterClear.data().revision, 3);
+});
+
