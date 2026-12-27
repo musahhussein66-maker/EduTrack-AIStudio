@@ -29,6 +29,8 @@ import {
   submitNewAttendance,
   resumeInProgressAttendance,
   editCompletedAttendance,
+  clearInterruptedEditFlag,
+  continueInterruptedEdit,
 } from "../services/attendance-service.js";
 import {
   validateProfileUpdate,
@@ -42,6 +44,7 @@ import {
   attendanceErrorMessage,
 } from "../utils/errors.js";
 import {
+  COMPLETION_STATUS,
   getGreeting,
   formatLocalDateKey,
   formatReadableDate,
@@ -50,9 +53,15 @@ import {
   formatFirestoreDate,
   buildSessionId,
   partitionSessionsByStatus,
+  partitionCompletedSessionRows,
   computeEntryCounts,
   detectSessionCountMismatch,
   summarizeTodayAttendance,
+  resolveRecoverySnapshotUpdate,
+  deriveRecoveryCounts,
+  normalizeAttendanceEntry,
+  normalizeSessionNote,
+  entriesMatch,
 } from "../utils/attendance-stats.js";
 import {
   showAlert,
@@ -148,9 +157,21 @@ const liveLateCount = document.querySelector("#live-late-count");
 const liveAbsentCount = document.querySelector("#live-absent-count");
 const markAllPresentBtn = document.querySelector("#mark-all-present-btn");
 const attendanceSheet = document.querySelector("#attendance-sheet");
+const attendancePostCompletionSection = document.querySelector("#attendance-post-completion-section");
+const attendancePostCompletionList = document.querySelector("#attendance-post-completion-list");
+const attendancePendingRecoveryPanel = document.querySelector("#attendance-pending-recovery-panel");
+const recoveryPanelCounts = document.querySelector("#recovery-panel-counts");
+const recoveryPanelDesc = document.querySelector("#recovery-panel-desc");
+const recoveryPanelList = document.querySelector("#recovery-panel-list");
+const recoveryPanelMeta = document.querySelector("#recovery-panel-meta");
+const attendanceContinueRecoveryBtn = document.querySelector("#attendance-continue-recovery-btn");
+const attendanceDiscardPendingBtn = document.querySelector("#attendance-discard-pending-btn");
 const attendanceNotesInput = document.querySelector("#attendance-session-notes");
 const attendanceSubmitBtn = document.querySelector("#attendance-submit-btn");
 const attendanceConfirmClearBtn = document.querySelector("#attendance-confirm-clear-btn");
+const attendanceConfirmPanel = document.querySelector("#attendance-confirm-panel");
+const attendanceConfirmAcceptBtn = document.querySelector("#attendance-confirm-accept-btn");
+const attendanceConfirmCancelBtn = document.querySelector("#attendance-confirm-cancel-btn");
 const attendanceProgressHint = document.querySelector("#attendance-progress-hint");
 
 // History view elements
@@ -192,6 +213,8 @@ const state = {
     session: null,
     existingEntries: [],
     rows: [], // { studentId, studentName, studentCode, status, note, isNewInEdit }
+    postCompletionStudents: [], // read-only active students added after session completion
+    pendingRecovery: null, // validated same-tab recovery snapshot (never persisted across reloads)
   },
 };
 
@@ -348,23 +371,31 @@ function renderDashboardOverview() {
   }
 
   // Distinct incomplete submission / interrupted bulk-edit banner
+  const allInterruptedEdits = state.recentSessions.filter(
+    (s) => s.submissionStatus === SESSION_STATUS.COMPLETED && s.editInProgress
+  );
   const firstInterruptedEdit =
     state.todaySessions.find((s) => s.submissionStatus === SESSION_STATUS.COMPLETED && s.editInProgress) ||
-    state.recentSessions.find((s) => s.submissionStatus === SESSION_STATUS.COMPLETED && s.editInProgress) ||
+    allInterruptedEdits[0] ||
     null;
 
   if (dashboardInProgressBanner) {
     if (firstIncomplete) {
       const savedCount = Number(firstIncomplete.totalStudents) || 0;
+      const interruptedSuffix =
+        allInterruptedEdits.length > 0
+          ? ` Also: ${allInterruptedEdits.length} completed ${allInterruptedEdits.length === 1 ? "session has" : "sessions have"} an interrupted edit warning.`
+          : "";
       dashboardInProgressBanner.hidden = false;
       if (dashboardInProgressTitle) {
         dashboardInProgressTitle.textContent = `Incomplete attendance: ${firstIncomplete.className} (${formatDateKeyLabel(firstIncomplete.dateKey)})`;
       }
       if (dashboardInProgressDesc) {
         dashboardInProgressDesc.textContent =
-          savedCount === 0
+          (savedCount === 0
             ? "Submission started with 0 student entries saved so far. Not counted in finalized attendance until resumed and completed."
-            : `${savedCount} student ${savedCount === 1 ? "entry" : "entries"} saved so far (incomplete). Not counted in finalized attendance until resumed and completed.`;
+            : `${savedCount} student ${savedCount === 1 ? "entry" : "entries"} saved so far (incomplete). Not counted in finalized attendance until resumed and completed.`) +
+          interruptedSuffix;
       }
       if (dashboardResumeBtn) {
         dashboardResumeBtn.textContent = "Resume submission";
@@ -775,18 +806,204 @@ function updateLiveAttendanceCounts() {
   if (liveAbsentCount) liveAbsentCount.textContent = `${counts.absentCount} Absent`;
 }
 
+function captureRecoverySnapshot(err, activeSessionId) {
+  const { nextSnapshot, status } = resolveRecoverySnapshotUpdate(
+    state.attendance.pendingRecovery,
+    err,
+    activeSessionId
+  );
+  state.attendance.pendingRecovery = nextSnapshot;
+  return { status };
+}
+
+function formatCompletionOutcome(result) {
+  const rev = result?.session?.revision || 1;
+  switch (result?.completionStatus) {
+    case COMPLETION_STATUS.EDIT_COMPLETED:
+      return {
+        message: `Attendance edit saved (Completed · Revision ${rev}).`,
+        variant: "success",
+      };
+    case COMPLETION_STATUS.METADATA_SAVED:
+      return {
+        message: `Session details updated (Completed · Revision ${rev}).`,
+        variant: "success",
+      };
+    case COMPLETION_STATUS.RECOVERY_COMPLETED:
+      return {
+        message: `Attendance recovery completed (Completed · Revision ${rev}).`,
+        variant: "success",
+      };
+    case COMPLETION_STATUS.OPERATION_COMPLETED_WARNING_ACTIVE:
+      return {
+        message: `Your changes were saved (Completed · Revision ${rev}), but the earlier interrupted-edit warning is still active because unapplied changes from that attempt were not resolved.`,
+        variant: "warn",
+      };
+    case COMPLETION_STATUS.INTERRUPTED_CLEARED_ACCEPTED:
+      return {
+        message: `Saved attendance accepted and warning cleared (Completed · Revision ${rev}). Earlier unapplied changes were abandoned.`,
+        variant: "info",
+      };
+    case COMPLETION_STATUS.CONTINUE_REMAINING:
+      return {
+        message: `Saved ${result.savedChanges} of ${result.totalChanges} changes (${result.remainingChanges} remaining). Click “Continue remaining changes” to finish.`,
+        variant: "warn",
+      };
+    default:
+      return {
+        message: `Attendance finalized (Completed · Revision ${rev}).`,
+        variant: "success",
+      };
+  }
+}
+
+function renderPostCompletionSection() {
+  if (!attendancePostCompletionSection || !attendancePostCompletionList) return;
+  const students = state.attendance.postCompletionStudents || [];
+  attendancePostCompletionList.replaceChildren();
+  if (students.length === 0) {
+    attendancePostCompletionSection.hidden = true;
+    return;
+  }
+  for (const student of students) {
+    const row = el("div", "attendance-row attendance-row--readonly");
+    const col = el("div", "attendance-row__student");
+    col.append(el("div", "attendance-row__name", student.fullName));
+    const meta = [student.studentCode, "Added after completion"].filter(Boolean).join(" · ");
+    col.append(el("div", "attendance-row__meta", meta));
+    const badge = el("span", "status-badge status-badge--inactive", "Not on this roll");
+    row.append(col, badge);
+    attendancePostCompletionList.append(row);
+  }
+  attendancePostCompletionSection.hidden = false;
+}
+
+function renderPendingRecoveryPanel(existingSession) {
+  const activeSessionId = existingSession?.sessionId || "";
+  const recovery = state.attendance.pendingRecovery;
+  const hasValid = Boolean(activeSessionId && isValidRecoverySnapshot(recovery, activeSessionId));
+
+  if (!attendancePendingRecoveryPanel) return;
+
+  if (!hasValid) {
+    attendancePendingRecoveryPanel.hidden = true;
+    if (attendanceSubmitBtn) attendanceSubmitBtn.disabled = false;
+    if (markAllPresentBtn) markAllPresentBtn.disabled = false;
+    return;
+  }
+
+  const counts = deriveRecoveryCounts(recovery);
+  const inFlight = recovery.inFlightBatch;
+  const isClearOnly = inFlight?.kind === "clear_only";
+  const isMetadataOnly =
+    inFlight?.kind === "metadata_only" ||
+    (counts.totalChanges === 0 && recovery.pendingMetadata.hasMetadataChange);
+
+  if (recoveryPanelCounts) {
+    recoveryPanelCounts.textContent =
+      counts.totalChanges > 0
+        ? `${counts.savedChanges} saved · ${counts.remainingChanges} remaining`
+        : inFlight
+          ? "Confirmation pending"
+          : "Pending review";
+  }
+
+  if (recoveryPanelDesc) {
+    if (isClearOnly) {
+      recoveryPanelDesc.textContent =
+        "The last confirmation to accept saved attendance and clear the warning did not receive a response. Click “Continue remaining changes” to check the server without duplicating writes.";
+    } else if (isMetadataOnly) {
+      recoveryPanelDesc.textContent =
+        "A session note or class name update did not receive a confirmation response. Click “Continue remaining changes” to check the server and finish safely.";
+    } else if (inFlight) {
+      recoveryPanelDesc.textContent =
+        "The last batch did not receive a confirmation response. Your unconfirmed changes are preserved in this browser tab only (they will be lost if you reload). Click “Continue remaining changes” to verify what saved and complete the remaining updates.";
+    } else {
+      recoveryPanelDesc.textContent =
+        "Some changes from your last edit have not been saved yet. They are preserved in this browser tab only (reloading loses them). Click “Continue remaining changes” to finish applying them.";
+    }
+  }
+
+  if (recoveryPanelList) {
+    recoveryPanelList.replaceChildren();
+    const savedById = new Map(
+      (state.attendance.existingEntries || []).map((e) => {
+        const n = normalizeAttendanceEntry(e);
+        return [n.studentId, n];
+      })
+    );
+    const pendingEntries = Object.values(recovery.pendingById || {}).sort((a, b) =>
+      String(a.studentName || "").localeCompare(String(b.studentName || ""))
+    );
+    for (const pending of pendingEntries) {
+      const saved = savedById.get(pending.studentId);
+      const savedLabel = saved
+        ? `${saved.status}${saved.note ? ` (“${saved.note}”)` : ""}`
+        : "unknown";
+      const pendingLabel = `${pending.status}${pending.note ? ` (“${pending.note}”)` : ""}`;
+      const text =
+        saved && entriesMatch(saved, pending)
+          ? `${pending.studentName}: matches server (${pendingLabel}) — pending confirmation`
+          : `${pending.studentName}: Saved ${savedLabel} → Pending ${pendingLabel}`;
+      recoveryPanelList.append(el("li", "", text));
+    }
+    recoveryPanelList.hidden = pendingEntries.length === 0;
+  }
+
+  if (recoveryPanelMeta) {
+    if (recovery.pendingMetadata?.hasMetadataChange) {
+      const parts = [];
+      const prevClass = String(existingSession?.className ?? "").trim();
+      const prevNote = normalizeSessionNote(existingSession?.notes);
+      if (recovery.pendingMetadata.className !== prevClass) {
+        parts.push(`Class name → “${recovery.pendingMetadata.className}”`);
+      }
+      if (recovery.pendingMetadata.notes !== prevNote) {
+        parts.push(
+          recovery.pendingMetadata.notes
+            ? `Session note → “${recovery.pendingMetadata.notes}”`
+            : "Session note → (cleared)"
+        );
+      }
+      recoveryPanelMeta.textContent =
+        parts.length > 0
+          ? `Pending session details: ${parts.join(" · ")}`
+          : "Pending session details update awaiting confirmation.";
+      recoveryPanelMeta.hidden = false;
+    } else {
+      recoveryPanelMeta.hidden = true;
+    }
+  }
+
+  // Prevent ordinary saves while an active recovery snapshot must be continued or discarded.
+  if (attendanceSubmitBtn) attendanceSubmitBtn.disabled = true;
+  if (markAllPresentBtn) markAllPresentBtn.disabled = true;
+  attendancePendingRecoveryPanel.hidden = false;
+}
+
 function renderAttendanceSheet() {
   if (!attendanceSheet) return;
   attendanceSheet.replaceChildren();
 
+  const activeSessionId = state.attendance.session?.sessionId || "";
+  const hasRecovery = isValidRecoverySnapshot(state.attendance.pendingRecovery, activeSessionId);
+  const pendingById = hasRecovery ? state.attendance.pendingRecovery.pendingById : null;
+
   for (const row of state.attendance.rows) {
-    const item = el("div", "attendance-row");
+    const pendingEntry = pendingById && Object.prototype.hasOwnProperty.call(pendingById, row.studentId)
+      ? pendingById[row.studentId]
+      : null;
+    const item = el("div", pendingEntry ? "attendance-row attendance-row--pending" : "attendance-row");
     const studentCol = el("div", "attendance-row__student");
-    studentCol.append(el("div", "attendance-row__name", row.studentName));
+    const nameEl = el("div", "attendance-row__name", row.studentName);
+    if (pendingEntry) {
+      nameEl.append(el("span", "recovery-pending-badge", `Pending: ${pendingEntry.status}`));
+    }
+    studentCol.append(nameEl);
 
     const metaParts = [];
     if (row.studentCode) metaParts.push(row.studentCode);
-    if (row.isNewInEdit) metaParts.push("Added since last save (will be included in atomic edit)");
+    if (row.isNewInEdit) metaParts.push("Added since last save (will be included in resume)");
     if (metaParts.length > 0) {
       studentCol.append(el("div", "attendance-row__meta", metaParts.join(" · ")));
     }
@@ -834,13 +1051,27 @@ function renderAttendanceSheet() {
   updateLiveAttendanceCounts();
 }
 
-async function loadAttendanceWorkspace(classId, dateKey) {
+async function loadAttendanceWorkspace(
+  classId,
+  dateKey,
+  { preservePendingRecovery = false } = {}
+) {
   state.attendance.classId = classId;
   state.attendance.dateKey = dateKey;
   hideAlert(attendanceAlert);
+  if (attendanceConfirmPanel) attendanceConfirmPanel.hidden = true;
   if (attendanceProgressHint) attendanceProgressHint.textContent = "";
 
+  const targetSessionId = classId ? buildSessionId(classId, dateKey) : "";
+  if (
+    !preservePendingRecovery ||
+    !isValidRecoverySnapshot(state.attendance.pendingRecovery, targetSessionId)
+  ) {
+    state.attendance.pendingRecovery = null;
+  }
+
   if (!classId) {
+    state.attendance.postCompletionStudents = [];
     if (attendanceWorkspace) attendanceWorkspace.hidden = true;
     if (attendanceEmpty) attendanceEmpty.hidden = false;
     if (attendanceEmptyTitle) attendanceEmptyTitle.textContent = "Select a class to record attendance";
@@ -871,6 +1102,7 @@ async function loadAttendanceWorkspace(classId, dateKey) {
     state.attendance.existingEntries = existingEntries;
 
     if (activeStudents.length === 0 && existingEntries.length === 0) {
+      state.attendance.postCompletionStudents = [];
       if (attendanceWorkspace) attendanceWorkspace.hidden = true;
       if (attendanceEmpty) attendanceEmpty.hidden = false;
       if (attendanceEmptyTitle) attendanceEmptyTitle.textContent = "No active students in this class";
@@ -885,38 +1117,48 @@ async function loadAttendanceWorkspace(classId, dateKey) {
       return;
     }
 
-    const mergedRows = [];
-    const seenIds = new Set();
+    if (existingSession?.submissionStatus === SESSION_STATUS.COMPLETED) {
+      // Completed sessions keep existing entries (including deactivated students) editable
+      // and isolate active students added after completion in a read-only section.
+      const { editableRows, postCompletionStudents } = partitionCompletedSessionRows(
+        existingEntries,
+        activeStudents
+      );
+      state.attendance.rows = editableRows;
+      state.attendance.postCompletionStudents = postCompletionStudents;
+    } else {
+      const mergedRows = [];
+      const seenIds = new Set();
 
-    // Include previously recorded entries (even if student was later marked inactive during past edits)
-    for (const entry of existingEntries) {
-      const studentObj = activeStudents.find((s) => s.studentId === entry.studentId);
-      seenIds.add(entry.studentId);
-      mergedRows.push({
-        studentId: entry.studentId,
-        studentName: studentObj?.fullName || entry.studentName,
-        studentCode: studentObj?.studentCode || "",
-        status: entry.status,
-        note: entry.note || "",
-        isNewInEdit: false,
-      });
+      for (const entry of existingEntries) {
+        const studentObj = activeStudents.find((s) => s.studentId === entry.studentId);
+        seenIds.add(entry.studentId);
+        mergedRows.push({
+          studentId: entry.studentId,
+          studentName: studentObj?.fullName || entry.studentName,
+          studentCode: studentObj?.studentCode || "",
+          status: entry.status,
+          note: entry.note || "",
+          isNewInEdit: false,
+        });
+      }
+
+      for (const student of activeStudents) {
+        if (seenIds.has(student.studentId)) continue;
+        mergedRows.push({
+          studentId: student.studentId,
+          studentName: student.fullName,
+          studentCode: student.studentCode || "",
+          status: ATTENDANCE_STATUS.PRESENT,
+          note: "",
+          isNewInEdit: Boolean(existingSession),
+        });
+      }
+
+      mergedRows.sort((a, b) => a.studentName.localeCompare(b.studentName));
+      state.attendance.rows = mergedRows;
+      state.attendance.postCompletionStudents = [];
     }
-
-    // Include active students not yet recorded in this session
-    for (const student of activeStudents) {
-      if (seenIds.has(student.studentId)) continue;
-      mergedRows.push({
-        studentId: student.studentId,
-        studentName: student.fullName,
-        studentCode: student.studentCode || "",
-        status: ATTENDANCE_STATUS.PRESENT,
-        note: "",
-        isNewInEdit: Boolean(existingSession),
-      });
-    }
-
-    mergedRows.sort((a, b) => a.studentName.localeCompare(b.studentName));
-    state.attendance.rows = mergedRows;
 
     if (attendanceNotesInput) {
       attendanceNotesInput.value = existingSession?.notes || "";
@@ -936,6 +1178,11 @@ async function loadAttendanceWorkspace(classId, dateKey) {
         attendanceConfirmClearBtn.dataset.label = label;
       }
     };
+
+    const hasValidRecovery = isValidRecoverySnapshot(
+      state.attendance.pendingRecovery,
+      existingSession?.sessionId || ""
+    );
 
     if (!existingSession) {
       if (attendanceModeBadge) {
@@ -973,10 +1220,12 @@ async function loadAttendanceWorkspace(classId, dateKey) {
           attendanceModeBadge.textContent = `Completed · Edit interrupted (Rev ${rev})`;
         }
         setSubmitLabel(`Save atomic edit (Revision ${rev + 1})`);
-        setConfirmClearState(true, `Confirm saved attendance & clear warning (Revision ${rev + 1})`);
+        setConfirmClearState(true, "Accept saved attendance…");
         showTypedAlert(
           attendanceAlert,
-          `A previous multi-batch edit stopped before finishing (Revision ${rev}). This form shows only the last saved server state—any unsubmitted changes from the interrupted attempt were not saved. Re-apply any remaining changes and click “Save atomic edit (Revision ${rev + 1})”, or click “Confirm saved attendance & clear warning” if the saved entries are correct.`,
+          hasValidRecovery
+            ? `A previous multi-batch edit stopped before finishing (Revision ${rev}). Review the unsaved changes preserved in this tab above, or use “Accept saved attendance…” if you want to abandon them and keep only the saved server entries.`
+            : `A previous multi-batch edit stopped before finishing (Revision ${rev}). Unapplied changes from the interrupted attempt were not saved to the server and cannot be reconstructed after a page reload. Re-apply any remaining changes manually, or click “Accept saved attendance…” to keep only the saved entries and clear the warning.`,
           "warn"
         );
       } else {
@@ -1000,6 +1249,8 @@ async function loadAttendanceWorkspace(classId, dateKey) {
     if (attendanceEmpty) attendanceEmpty.hidden = true;
     if (attendanceWorkspace) attendanceWorkspace.hidden = false;
     renderAttendanceSheet();
+    renderPostCompletionSection();
+    renderPendingRecoveryPanel(existingSession);
   } catch (err) {
     showTypedAlert(attendanceAlert, attendanceErrorMessage(err), "error");
   }
@@ -1400,6 +1651,8 @@ function bindAttendanceAndHistory() {
 
   if (markAllPresentBtn) {
     markAllPresentBtn.addEventListener("click", () => {
+      const activeSessionId = state.attendance.session?.sessionId || "";
+      if (isValidRecoverySnapshot(state.attendance.pendingRecovery, activeSessionId)) return;
       for (const row of state.attendance.rows) {
         row.status = ATTENDANCE_STATUS.PRESENT;
       }
@@ -1414,6 +1667,18 @@ function bindAttendanceAndHistory() {
       const dateKey = attendanceDateInput?.value || formatLocalDateKey();
       const notes = attendanceNotesInput?.value || "";
       const selectedClass = state.classes.find((c) => c.classId === classId);
+      const existingSession = state.attendance.session;
+      const activeSessionId = existingSession?.sessionId || (classId ? buildSessionId(classId, dateKey) : "");
+
+      if (isValidRecoverySnapshot(state.attendance.pendingRecovery, activeSessionId)) {
+        showTypedAlert(
+          attendanceAlert,
+          "You have unsaved recovery changes in this tab. Use “Continue remaining changes” or discard them before starting a new edit.",
+          "warn"
+        );
+        return;
+      }
+
       const entries = state.attendance.rows.map((r) => ({
         studentId: r.studentId,
         studentName: r.studentName,
@@ -1427,7 +1692,6 @@ function bindAttendanceAndHistory() {
         return;
       }
 
-      const existingSession = state.attendance.session;
       const busyLabel = !existingSession
         ? "Submitting attendance…"
         : existingSession.submissionStatus === SESSION_STATUS.IN_PROGRESS
@@ -1444,9 +1708,9 @@ function bindAttendanceAndHistory() {
       };
 
       try {
-        let savedSession;
+        let outcome;
         if (!existingSession) {
-          savedSession = await submitNewAttendance({
+          const savedSession = await submitNewAttendance({
             teacherId: state.profile.uid,
             classId,
             className: selectedClass?.name || "Class",
@@ -1455,8 +1719,12 @@ function bindAttendanceAndHistory() {
             notes,
             onProgress,
           });
+          outcome = {
+            session: savedSession,
+            completionStatus: null,
+          };
         } else if (existingSession.submissionStatus === SESSION_STATUS.IN_PROGRESS) {
-          savedSession = await resumeInProgressAttendance({
+          const savedSession = await resumeInProgressAttendance({
             teacherId: state.profile.uid,
             session: existingSession,
             className: selectedClass?.name || existingSession.className,
@@ -1464,8 +1732,12 @@ function bindAttendanceAndHistory() {
             notes,
             onProgress,
           });
+          outcome = {
+            session: savedSession,
+            completionStatus: null,
+          };
         } else {
-          savedSession = await editCompletedAttendance({
+          outcome = await editCompletedAttendance({
             teacherId: state.profile.uid,
             session: existingSession,
             nextEntries: entries,
@@ -1475,60 +1747,173 @@ function bindAttendanceAndHistory() {
           });
         }
 
+        state.attendance.pendingRecovery = null;
+        const { message, variant } = formatCompletionOutcome(outcome);
         await refreshAttendanceSessions();
         await loadAttendanceWorkspace(classId, dateKey);
-        showTypedAlert(
-          attendanceAlert,
-          `Attendance finalized (Completed · Revision ${savedSession?.revision || 1}).`,
-          "success"
-        );
+        showTypedAlert(attendanceAlert, message, variant);
       } catch (err) {
-        const errorText = err?.partialEditCommitted
-          ? `Saved ${err.savedChanges} of ${err.totalChanges} changes before an error occurred. The remaining ${err.remainingChanges} changes were NOT saved. Reloaded the current saved server state—review entries below before continuing.`
-          : attendanceErrorMessage(err);
-        // Refresh session state from server after conflict, partial edit, or interrupted >4 submission
+        // Capture & validate err.recovery synchronously BEFORE any await / reload.
+        const captureResult = captureRecoverySnapshot(err, activeSessionId);
+        let errorText;
+        if (captureResult.status === "unavailable") {
+          errorText =
+            "The edit stopped, and recovery details could not be preserved safely. Review the saved server attendance below and re-apply any missing changes.";
+        } else if (err?.partialEditCommitted) {
+          errorText = `Saved ${err.savedChanges} of ${err.totalChanges} changes before an error occurred. The remaining ${err.remainingChanges} changes are preserved in this tab (do not reload). Review the recovery panel above to continue.`;
+        } else if (captureResult.status === "captured") {
+          errorText = `${attendanceErrorMessage(err)} Your pending changes are preserved in this tab—use “Continue remaining changes” to check the server and finish safely.`;
+        } else {
+          errorText = attendanceErrorMessage(err);
+        }
+
         await refreshAttendanceSessions().catch(() => {});
-        await loadAttendanceWorkspace(classId, dateKey).catch(() => {});
+        await loadAttendanceWorkspace(classId, dateKey, { preservePendingRecovery: true }).catch(
+          () => {}
+        );
         showTypedAlert(attendanceAlert, errorText, "error");
       } finally {
         setBusy(attendanceSubmitBtn, false);
+        renderPendingRecoveryPanel(state.attendance.session);
         if (attendanceProgressHint) attendanceProgressHint.textContent = "";
       }
     });
   }
 
+  if (attendanceContinueRecoveryBtn) {
+    attendanceContinueRecoveryBtn.addEventListener("click", async () => {
+      const existingSession = state.attendance.session;
+      const classId = attendanceClassSelect?.value || "";
+      const dateKey = attendanceDateInput?.value || formatLocalDateKey();
+      const activeSessionId = existingSession?.sessionId || (classId ? buildSessionId(classId, dateKey) : "");
+      const recovery = state.attendance.pendingRecovery;
+      if (!isValidRecoverySnapshot(recovery, activeSessionId)) {
+        showTypedAlert(attendanceAlert, attendanceErrorMessage({ code: "edutrack/recovery-unavailable" }), "error");
+        return;
+      }
+
+      hideAlert(attendanceAlert);
+      setBusy(attendanceContinueRecoveryBtn, true, "Checking server & continuing…");
+      if (attendanceDiscardPendingBtn) attendanceDiscardPendingBtn.disabled = true;
+
+      const onProgress = ({ saved, total, chunk, chunks }) => {
+        if (attendanceProgressHint) {
+          attendanceProgressHint.textContent = `Recovery batch ${chunk} of ${chunks} (${saved}/${total} students)…`;
+        }
+      };
+
+      try {
+        const result = await continueInterruptedEdit({
+          teacherId: state.profile.uid,
+          recovery,
+          onProgress,
+        });
+        state.attendance.pendingRecovery = null;
+        const { message, variant } = formatCompletionOutcome(result);
+        await refreshAttendanceSessions();
+        await loadAttendanceWorkspace(classId, dateKey);
+        showTypedAlert(attendanceAlert, message, variant);
+      } catch (err) {
+        const captureResult = captureRecoverySnapshot(err, activeSessionId);
+        let errorText;
+        if (captureResult.status === "unavailable") {
+          errorText =
+            "Recovery could not be completed and the recovery snapshot was unavailable. Reloaded the saved server state below.";
+        } else if (err?.code === "edutrack/session-conflict") {
+          errorText = attendanceErrorMessage(err);
+        } else if (err?.partialEditCommitted) {
+          errorText = `Saved ${err.savedChanges} of ${err.totalChanges} changes (${err.remainingChanges} remaining). Use “Continue remaining changes” again when your connection stabilizes.`;
+        } else if (captureResult.status === "captured" || captureResult.status === "preserved") {
+          errorText = `${attendanceErrorMessage(err)} Your recovery state is still preserved in this tab.`;
+        } else {
+          errorText = attendanceErrorMessage(err);
+        }
+        await refreshAttendanceSessions().catch(() => {});
+        await loadAttendanceWorkspace(classId, dateKey, { preservePendingRecovery: true }).catch(
+          () => {}
+        );
+        showTypedAlert(attendanceAlert, errorText, "error");
+      } finally {
+        setBusy(attendanceContinueRecoveryBtn, false);
+        if (attendanceDiscardPendingBtn) attendanceDiscardPendingBtn.disabled = false;
+        renderPendingRecoveryPanel(state.attendance.session);
+        if (attendanceProgressHint) attendanceProgressHint.textContent = "";
+      }
+    });
+  }
+
+  if (attendanceDiscardPendingBtn) {
+    attendanceDiscardPendingBtn.addEventListener("click", async () => {
+      const classId = attendanceClassSelect?.value || "";
+      const dateKey = attendanceDateInput?.value || formatLocalDateKey();
+      state.attendance.pendingRecovery = null;
+      await loadAttendanceWorkspace(classId, dateKey, { preservePendingRecovery: false });
+      showTypedAlert(
+        attendanceAlert,
+        "Discarded unsaved tab changes and reloaded the current saved server state.",
+        "info"
+      );
+    });
+  }
+
+  // Option A — Genuine two-step confirmation: button ONLY reveals the inline panel (zero writes).
   if (attendanceConfirmClearBtn) {
-    attendanceConfirmClearBtn.addEventListener("click", async () => {
+    attendanceConfirmClearBtn.addEventListener("click", () => {
+      if (!attendanceConfirmPanel) return;
+      const existingSession = state.attendance.session;
+      if (!existingSession || !existingSession.editInProgress) return;
+      attendanceConfirmPanel.hidden = false;
+      attendanceConfirmAcceptBtn?.focus();
+    });
+  }
+
+  if (attendanceConfirmCancelBtn) {
+    attendanceConfirmCancelBtn.addEventListener("click", () => {
+      if (attendanceConfirmPanel) attendanceConfirmPanel.hidden = true;
+    });
+  }
+
+  if (attendanceConfirmAcceptBtn) {
+    attendanceConfirmAcceptBtn.addEventListener("click", async () => {
       const existingSession = state.attendance.session;
       const classId = attendanceClassSelect?.value || "";
       const dateKey = attendanceDateInput?.value || formatLocalDateKey();
       if (!existingSession || !existingSession.editInProgress) return;
 
+      const activeSessionId = existingSession.sessionId;
       hideAlert(attendanceAlert);
-      setBusy(attendanceConfirmClearBtn, true, "Confirming…");
+      setBusy(attendanceConfirmAcceptBtn, true, "Accepting saved attendance…");
+      if (attendanceConfirmCancelBtn) attendanceConfirmCancelBtn.disabled = true;
+
       try {
-        const selectedClass = state.classes.find((c) => c.classId === classId);
-        const savedSession = await editCompletedAttendance({
+        // Dedicated clear-only path: NEVER sends notes, className, or entries.
+        const result = await clearInterruptedEditFlag({
           teacherId: state.profile.uid,
           session: existingSession,
-          nextEntries: state.attendance.existingEntries,
-          className: selectedClass?.name || existingSession.className,
-          notes: attendanceNotesInput?.value || existingSession.notes || "",
-          confirmClearInterruptedEdit: true,
+          expectedRevision: existingSession.revision,
         });
+        state.attendance.pendingRecovery = null;
+        if (attendanceConfirmPanel) attendanceConfirmPanel.hidden = true;
+        const { message, variant } = formatCompletionOutcome(result);
         await refreshAttendanceSessions();
         await loadAttendanceWorkspace(classId, dateKey);
-        showTypedAlert(
-          attendanceAlert,
-          `Saved attendance confirmed and warning cleared (Completed · Revision ${savedSession?.revision || 1}).`,
-          "success"
-        );
+        showTypedAlert(attendanceAlert, message, variant);
       } catch (err) {
+        const captureResult = captureRecoverySnapshot(err, activeSessionId);
+        if (attendanceConfirmPanel) attendanceConfirmPanel.hidden = true;
         await refreshAttendanceSessions().catch(() => {});
-        await loadAttendanceWorkspace(classId, dateKey).catch(() => {});
-        showTypedAlert(attendanceAlert, attendanceErrorMessage(err), "error");
+        await loadAttendanceWorkspace(classId, dateKey, { preservePendingRecovery: true }).catch(
+          () => {}
+        );
+        const msg =
+          captureResult.status === "captured"
+            ? `${attendanceErrorMessage(err)} Use “Continue remaining changes” above to verify whether the warning was already cleared without duplicating writes.`
+            : attendanceErrorMessage(err);
+        showTypedAlert(attendanceAlert, msg, "error");
       } finally {
-        setBusy(attendanceConfirmClearBtn, false);
+        setBusy(attendanceConfirmAcceptBtn, false);
+        if (attendanceConfirmCancelBtn) attendanceConfirmCancelBtn.disabled = false;
+        renderPendingRecoveryPanel(state.attendance.session);
       }
     });
   }
