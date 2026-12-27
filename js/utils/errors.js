@@ -53,6 +53,8 @@ const ATTENDANCE_ERRORS = {
   "edutrack/duplicate-student-entry": "Duplicate student entries were detected. Refresh the class roll and try again.",
   "edutrack/session-conflict": "This attendance session was updated on another tab or device. The latest saved state has been reloaded—please review and try again.",
   "edutrack/partial-edit-interrupted": "Only part of this bulk edit was saved before an error occurred. Review the current saved entries before continuing.",
+  "edutrack/recovery-unavailable": "The unapplied changes from the previous attempt are not available in this tab. Review the saved server entries before continuing.",
+  "edutrack/clear-not-needed": "This session no longer has an active interrupted-edit warning.",
 };
 
 const FALLBACK = "Something went wrong. Please try again.";
