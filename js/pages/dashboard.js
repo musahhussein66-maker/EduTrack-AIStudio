@@ -58,6 +58,7 @@ import {
   detectSessionCountMismatch,
   summarizeTodayAttendance,
   resolveRecoverySnapshotUpdate,
+  isValidRecoverySnapshot,
   deriveRecoveryCounts,
   normalizeAttendanceEntry,
   normalizeSessionNote,
