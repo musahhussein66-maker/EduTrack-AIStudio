@@ -400,6 +400,20 @@
             <div id="attendance-alert" class="alert" role="alert" aria-live="polite" hidden></div>
 
             <div id="attendance-workspace" hidden>
+              <div id="attendance-pending-recovery-panel" class="recovery-panel" role="region" aria-labelledby="recovery-panel-title" hidden>
+                <div class="recovery-panel__head">
+                  <h2 id="recovery-panel-title" class="recovery-panel__title">Unsaved changes from this session</h2>
+                  <span class="status-badge status-badge--in-progress" id="recovery-panel-counts">0 saved · 0 remaining</span>
+                </div>
+                <p class="recovery-panel__desc" id="recovery-panel-desc"></p>
+                <ul class="recovery-panel__list" id="recovery-panel-list"></ul>
+                <div class="recovery-panel__meta" id="recovery-panel-meta" hidden></div>
+                <div class="profile-form__actions">
+                  <button type="button" class="btn btn--primary btn--sm" id="attendance-continue-recovery-btn">Continue remaining changes</button>
+                  <button type="button" class="btn btn--ghost btn--sm" id="attendance-discard-pending-btn">Discard pending &amp; review saved state</button>
+                </div>
+              </div>
+
               <div class="attendance-toolbar" style="margin-bottom:1rem">
                 <div class="attendance-counts">
                   <span class="status-badge status-badge--present" id="live-present-count">0 Present</span>
@@ -411,6 +425,12 @@
 
               <div class="attendance-sheet" id="attendance-sheet"></div>
 
+              <section id="attendance-post-completion-section" class="post-completion-section" aria-labelledby="post-completion-title" hidden>
+                <h2 id="post-completion-title" class="post-completion-section__title">Students added after completion (read-only)</h2>
+                <p class="post-completion-section__desc">These active students were added after this roll was finalized. They cannot be added to a completed attendance session and will appear automatically on future rolls.</p>
+                <div class="post-completion-section__list" id="attendance-post-completion-list"></div>
+              </section>
+
               <div class="field" style="margin-top:1rem">
                 <div class="field__label-row">
                   <label for="attendance-session-notes">Session notes</label>
@@ -421,8 +441,17 @@
 
               <div class="profile-form__actions" style="margin-top:1rem">
                 <button type="button" class="btn btn--primary" id="attendance-submit-btn">Submit attendance</button>
-                <button type="button" class="btn btn--ghost" id="attendance-confirm-clear-btn" hidden>Confirm saved attendance &amp; clear warning</button>
+                <button type="button" class="btn btn--ghost" id="attendance-confirm-clear-btn" hidden>Accept saved attendance…</button>
                 <span class="field__hint" id="attendance-progress-hint"></span>
+              </div>
+
+              <div id="attendance-confirm-panel" class="confirm-panel" role="region" aria-labelledby="confirm-panel-title" hidden>
+                <h2 id="confirm-panel-title" class="confirm-panel__title">Accept saved attendance &amp; clear warning?</h2>
+                <p class="confirm-panel__desc">Only the attendance entries currently saved on the server will remain. Any earlier unapplied changes from the interrupted edit will be abandoned. Saved session notes and class name will not be changed.</p>
+                <div class="profile-form__actions">
+                  <button type="button" class="btn btn--primary btn--sm" id="attendance-confirm-accept-btn">Yes, accept saved attendance &amp; clear warning</button>
+                  <button type="button" class="btn btn--ghost btn--sm" id="attendance-confirm-cancel-btn">Cancel</button>
+                </div>
               </div>
             </div>
 
