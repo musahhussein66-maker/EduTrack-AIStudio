@@ -61,7 +61,7 @@ jobs:
         run: npm run build
 
       - name: 2. ESLint (Firestore security rules)
-        run: ./node_modules/.bin/eslint firestore.rules
+        run: ./node_modules/.bin/eslint firestore.rules js
 
       - name: 3. JavaScript unit tests
         run: npm test
